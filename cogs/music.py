@@ -559,16 +559,59 @@ class Music(commands.Cog):
         if player.text_channel and message.channel.id == player.text_channel.id and player.dashboard_message:
             self._schedule_sticky_refresh(message.guild)
 
-    @commands.hybrid_command(name="play", aliases=["p"], description="Play a local track first, otherwise search YouTube/SoundCloud.")
+    @commands.hybrid_command(name="play", aliases=["p"], description="Play a track or queue a local music folder.")
     @commands.guild_only()
     @commands.cooldown(3, 20, commands.BucketType.user)
-    async def play(self, ctx: commands.Context, *, query: str) -> None:
+    @app_commands.describe(query="Song name, URL, or local file search", folder="Queue every track from a folder in your music library")
+    async def play(self, ctx: commands.Context, query: str | None = None, folder: str | None = None) -> None:
         await ctx.defer()
-        song = await self.resolve_track(query, ctx.author)
-        await self.queue_resolved_song(ctx, ctx.author, song)
-        source = "local library" if song.is_local else "web"
-        await ctx.send(f"🎵 Queued **{song.title}** from the {source}.", allowed_mentions=discord.AllowedMentions.none())
+        if folder:
+            await self.refresh_library()
+            tracks = self.tracks_in_folder(await self.library_snapshot(), folder)
+            if not tracks:
+                raise commands.CommandError(f"No local tracks found in folder **{folder}**.")
+            await self.queue_local_tracks(ctx, tracks, shuffle=False)
+            await ctx.send(f"🎶 Queued **{len(tracks)} tracks** from folder **{folder}**.")
+        elif query:
+            song = await self.resolve_track(query, ctx.author)
+            await self.queue_resolved_song(ctx, ctx.author, song)
+            source = "local library" if song.is_local else "web"
+            await ctx.send(f"🎵 Queued **{song.title}** from the {source}.", allowed_mentions=discord.AllowedMentions.none())
+        else:
+            raise commands.BadArgument("Provide a song query or a music folder name.")
         await self.update_dashboard(ctx.guild)
+
+    @staticmethod
+    def tracks_in_folder(tracks: list[dict[str, Any]], folder: str) -> list[dict[str, Any]]:
+        """Match a folder by its relative path or any directory name in the path."""
+        wanted = folder.strip().replace("\\", "/").strip("/").casefold()
+        if not wanted:
+            return []
+        matches = []
+        for track in tracks:
+            path = Path(str(track.get("path", "")))
+            parts = [part.casefold() for part in path.parent.parts]
+            wanted_parts = wanted.split("/")
+            found = any(parts[index:index + len(wanted_parts)] == wanted_parts for index in range(len(parts) - len(wanted_parts) + 1))
+            if found:
+                matches.append(track)
+        return matches
+
+    async def queue_local_tracks(self, ctx: commands.Context, tracks: list[dict[str, Any]], shuffle: bool) -> int:
+        player = get_guild_player(self.bot, ctx.guild.id)
+        capacity = max(0, MAX_QUEUE_SIZE - len(player.queue))
+        tracks = tracks[:capacity]
+        if shuffle:
+            random.shuffle(tracks)
+        additions = [self.song_from_local(track, ctx.author) for track in tracks]
+        if not additions:
+            raise commands.CommandError("The queue is full or the folder has no playable tracks.")
+        await self.ensure_voice(ctx.guild, ctx.author)
+        player.text_channel = ctx.channel
+        player.queue.extend(additions)
+        if not player.current:
+            await self.play_next(ctx.guild)
+        return len(additions)
 
     @commands.hybrid_command(name="playnext", aliases=["pn", "nextsong"], description="Insert a song at queue position #1.")
     @commands.guild_only()
@@ -714,26 +757,32 @@ class Music(commands.Cog):
         await ctx.send(f"🔁 Loop mode set to **{mode}**.")
         await self.update_dashboard(ctx.guild)
 
-    @commands.hybrid_command(name="shuffle", description="Shuffle the active queue, or use 'all' for the full local library.")
+    @commands.hybrid_command(name="shuffle", description="Shuffle the queue, all local tracks, or a named music folder.")
     @commands.guild_only()
     @require_same_voice()
+    @app_commands.describe(scope="Use queue (default), all, or a folder name/path in your music library")
     async def shuffle(self, ctx: commands.Context, scope: str = "queue") -> None:
         player = get_guild_player(self.bot, ctx.guild.id)
         all_tracks = scope.casefold() in {"all", "library", "shuffleall"}
+        folder_tracks = False
         tracks: list[dict[str, Any]] = []
-        if all_tracks:
+        if all_tracks or scope.casefold() != "queue":
             await self.ensure_voice(ctx.guild, ctx.author)
             await self.refresh_library()
             tracks = await self.library_snapshot()
+            if not all_tracks:
+                tracks = self.tracks_in_folder(tracks, scope)
+                folder_tracks = True
         async with player._lock:
-            if all_tracks:
+            if all_tracks or folder_tracks:
                 capacity = max(0, MAX_QUEUE_SIZE - len(player.queue))
                 additions = [self.song_from_local(track, ctx.author) for track in tracks[:capacity]]
                 if not additions:
-                    raise commands.CommandError("No local tracks could be added; the library is empty or the queue is full.")
+                    label = f"folder **{scope}**" if folder_tracks else "the library"
+                    raise commands.CommandError(f"No local tracks could be added from {label}; it may be empty or the queue full.")
                 random.shuffle(additions)
                 player.queue.extend(additions)
-                message = f"🔀 Added and shuffled **{len(additions)}** local tracks."
+                message = f"🔀 Added and shuffled **{len(additions)}** local tracks" + (f" from **{scope}**." if folder_tracks else ".")
             else:
                 random.shuffle(player.queue)
                 message = f"🔀 Shuffled **{len(player.queue)}** queued tracks."
