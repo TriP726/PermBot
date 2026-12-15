@@ -1,0 +1,324 @@
+﻿==================================================================
+  DISCORD BOT — DATABASE BACKUP RESTORATION GUIDE
+==================================================================
+
+This document explains exactly how to restore your Discord bot's 
+database (warnings, tickets, playlists, events, temp voice states, 
+mod configuration, role panels) from a backup .zip archive.
+
+Keep this file in a safe place along with your backup .zip files.
+
+------------------------------------------------------------------
+  TABLE OF CONTENTS
+------------------------------------------------------------------
+  1. Understanding What Gets Backed Up
+  2. Backup File Locations
+  3. When You Should Restore a Backup
+  4. Full Step-by-Step Restore Process
+  5. Restoring on a New Computer or VPS
+  6. Restoring a Single Data File (Partial Restore)
+  7. Verifying the Restore Worked
+  8. Troubleshooting & Common Errors
+  9. Best Practices & Off-Site Backup Tips
+
+==================================================================
+  1. UNDERSTANDING WHAT GETS BACKED UP
+==================================================================
+
+Your bot stores all persistent settings inside the "data/" folder 
+as JSON files. Each backup .zip archive is a compressed snapshot 
+of that entire folder.
+
+Files typically included in a backup:
+
+  • warnings.json      — Every warning issued to members
+  • modconfig.json     — Mod-log channels & auto-mod filters
+  • tickets.json       — Ticket counter, category ID, active tickets
+  • tempvoice.json     — Join-to-Create voice hub settings
+  • playlists.json     — User custom playlists & favorite songs
+  • events.json        — Apollo-style scheduled events & RSVPs
+
+Files NOT included in a backup:
+
+  • Bot token          — kept outside the bot folder in %LOCALAPPDATA%\PermBot\.env (not backed up)
+  • music/             — Local audio files (back these up separately)
+  • cogs/              — Bot Python code files
+  • main.py, utils/    — Bot core code files
+
+==================================================================
+  2. BACKUP FILE LOCATIONS
+==================================================================
+
+  • All backup .zip files are stored inside the "backups/" folder 
+    in your bot's root directory.
+
+  • File naming pattern:
+      backup_daily_YYYY-MM-DD_HH-MM-SS.zip     (Automatic 24h)
+      backup_manual_YYYY-MM-DD_HH-MM-SS.zip    (From !backup)
+
+  • The system automatically keeps the most recent 30 daily 
+    backups and prunes older ones.
+
+  • You should also DOWNLOAD backup .zip files from your 
+    Discord DMs (from the !backup command) to keep off-site copies 
+    on your personal PC or cloud storage (Google Drive, Dropbox, etc).
+
+==================================================================
+  3. WHEN YOU SHOULD RESTORE A BACKUP
+==================================================================
+
+Restore a backup if:
+
+  • Your bot was moved to a new computer or server.
+  • Files in your "data/" folder got corrupted or accidentally deleted.
+  • You want to roll back changes (e.g. accidentally cleared warnings).
+  • You are migrating to a cloud VPS (DigitalOcean, Hetzner, etc).
+  • You reinstalled Windows or your operating system.
+
+==================================================================
+  4. FULL STEP-BY-STEP RESTORE PROCESS
+==================================================================
+
+STEP 1: STOP THE BOT
+--------------------
+  Your bot MUST be completely offline while restoring data. 
+  Running the bot during restore may cause file lock errors or 
+  overwrite the restored data.
+
+  • Go to your PowerShell window running the bot.
+  • Press:  Ctrl + C
+  • Wait until it fully shuts down and returns to the prompt.
+
+STEP 2: LOCATE YOUR BACKUP FILE
+-------------------------------
+  Find the backup .zip archive you want to restore from either:
+
+    a) Your local "backups/" folder inside the bot directory.
+       Example: C:\DiscordBot\backups\backup_daily_2025-04-15_02-00-00.zip
+
+    b) Your Discord DMs — download the .zip file from the bot's 
+       DM history to your computer.
+
+STEP 3: PROTECT YOUR CURRENT DATA (SAFETY)
+------------------------------------------
+  Before overwriting anything, make a safety copy of your current 
+  "data/" folder in case you need to roll back:
+
+  • Rename your existing "data" folder to "data_old_backup".
+  • Windows: Right-click "data" → Rename → type "data_old_backup".
+
+STEP 4: EXTRACT THE BACKUP ARCHIVE
+----------------------------------
+  • Right-click your backup .zip file.
+  • Click "Extract All..." (Windows) or use 7-Zip / WinRAR.
+  • Choose to extract into a temporary folder on your desktop
+    (e.g. "restore_temp").
+
+  Inside the extracted folder you will see the JSON files:
+      warnings.json
+      modconfig.json
+      tickets.json
+      tempvoice.json
+      playlists.json
+      events.json
+
+STEP 5: PLACE THE RESTORED DATA INTO YOUR BOT
+---------------------------------------------
+  • Create a fresh "data" folder inside your bot's root directory 
+    if it does not already exist.
+
+  • Copy ALL the extracted .json files from your temporary folder 
+    directly into the bot's "data/" folder.
+
+  Final expected structure:
+
+      DiscordBot/
+      ├── main.py
+      ├── (token is outside this folder: %LOCALAPPDATA%\PermBot\.env)
+      ├── cogs/
+      ├── utils/
+      ├── music/
+      ├── backups/
+      └── data/
+          ├── warnings.json
+          ├── modconfig.json
+          ├── tickets.json
+          ├── tempvoice.json
+          ├── playlists.json
+          └── events.json
+
+STEP 6: START THE BOT AGAIN
+---------------------------
+  • Open PowerShell in the bot's root directory.
+  • Run:
+        python main.py
+
+  • Confirm in the console that all cogs load successfully:
+        [INFO] Loaded cog: cogs.moderation
+        [INFO] Loaded cog: cogs.tickets
+        [INFO] Loaded cog: cogs.playlists
+        [INFO] Loaded cog: cogs.events
+        [INFO] Loaded cog: cogs.tempvoice
+        [INFO] Bot is online as YourBotName#0001
+
+STEP 7: VERIFY THE RESTORE WORKED
+---------------------------------
+  See "Section 7 — Verifying the Restore Worked" below.
+
+==================================================================
+  5. RESTORING ON A NEW COMPUTER OR VPS
+==================================================================
+
+If you are migrating your bot to a fresh machine, follow these steps:
+
+  1. Install Python 3.11 or newer on the new machine.
+
+  2. Install required dependencies:
+       pip install -U discord.py yt-dlp mutagen PyNaCl aiohttp
+
+  3. Install FFmpeg:
+       • Windows: Download from https://ffmpeg.org and add to PATH.
+       • Linux:   sudo apt install ffmpeg
+
+  4. Copy your entire bot folder to the new machine, including:
+       • main.py
+       • cogs/  folder
+       • utils/ folder
+       • music/ folder (your audio files)
+       • the token file (%LOCALAPPDATA%\PermBot\.env), copied separately
+         because it deliberately lives outside the bot folder
+
+  5. Create a new empty "data/" folder.
+
+  6. Extract your backup .zip and copy the .json files into "data/".
+
+  7. Start the bot with:  python main.py
+
+  8. The bot will reconnect to Discord and all warnings, tickets, 
+     playlists, events, and configurations will be exactly as they 
+     were on the old machine.
+
+==================================================================
+  6. RESTORING A SINGLE DATA FILE (PARTIAL RESTORE)
+==================================================================
+
+If you only need to restore ONE feature (e.g. only warnings):
+
+  1. Stop the bot with Ctrl + C.
+  2. Extract the backup .zip to a temporary location.
+  3. Copy ONLY the specific file you need into "data/" 
+     (e.g. only "warnings.json").
+  4. Leave all other current data files untouched.
+  5. Restart the bot with:  python main.py
+
+Common single-file restore scenarios:
+
+  • Restore only warnings:   copy warnings.json
+  • Restore only tickets:    copy tickets.json
+  • Restore only mod config: copy modconfig.json
+  • Restore only playlists:  copy playlists.json
+  • Restore only events:     copy events.json
+
+==================================================================
+  7. VERIFYING THE RESTORE WORKED
+==================================================================
+
+After starting the bot back up, test each restored feature:
+
+  • Warnings restored?
+        !warnings @someuser
+        → Should show their previous warning history.
+
+  • Mod-logs restored?
+        !modconfig
+        → Should show the correct mod-log channel and filters.
+
+  • Tickets restored?
+        Check that your "🎫 Support" category still works.
+        Try clicking "Open Ticket" — it should create ticket-XXXX.
+
+  • Playlists / Favorites restored?
+        !favorites
+        !playlists
+        → Should list all your previously saved songs.
+
+  • Events restored?
+        !events
+        → Should list all previously scheduled server events.
+
+  • Temp voice hub restored?
+        Try joining "➕ Join to Create"
+        → A private room should be auto-generated.
+
+If everything works, you can safely delete the "data_old_backup" 
+folder and the temporary "restore_temp" folder.
+
+==================================================================
+  8. TROUBLESHOOTING & COMMON ERRORS
+==================================================================
+
+PROBLEM: Bot won't start after restore — SyntaxError or JSONDecodeError
+FIX:  The backup file may be corrupted. Try restoring from a 
+      slightly older backup .zip archive instead.
+
+PROBLEM: Warnings / tickets are missing after restore
+FIX:  Make sure you copied the .json files DIRECTLY into "data/", 
+      not into a subfolder like "data/backup/".
+
+PROBLEM: "Permission Denied" when overwriting data files
+FIX:  The bot is still running. Fully stop it with Ctrl + C 
+      before copying files.
+
+PROBLEM: "Backups" folder is empty
+FIX:  The auto-backup runs every 24 hours from bot startup. 
+      Run "!backup" manually in Discord to force an immediate 
+      snapshot into "backups/" and your DMs.
+
+PROBLEM: Bot restored but doesn't recognize new servers
+FIX:  Data files store guild IDs. When you join a new server 
+      after restore, new default settings are created fresh.
+
+PROBLEM: Ticket channels/categories appear duplicated
+FIX:  Delete leftover ticket categories manually in Discord if 
+      you restored from a much older backup — then run 
+      "!setuptickets" again.
+
+==================================================================
+  9. BEST PRACTICES & OFF-SITE BACKUP TIPS
+==================================================================
+
+RECOMMENDED HABITS:
+
+  1. Run "!backup" before making major changes to your bot
+     (installing new cogs, editing files, moving computers, etc).
+
+  2. Download the .zip files from your Discord DMs every week 
+     and save them to:
+       • Google Drive
+       • Dropbox
+       • OneDrive
+       • An external USB drive
+
+  3. Keep at least 3 backups from different time periods:
+       • This week's
+       • Last month's
+       • 3–6 months ago
+
+  4. Store your token file (%LOCALAPPDATA%\PermBot\.env) separately —
+     NEVER share it, and NEVER commit it to Git.
+
+  5. If migrating to a paid VPS, always test the restore on the 
+     new machine BEFORE shutting down the old one.
+
+  6. Periodically test a restore in a spare folder to make sure 
+     your backups actually work (a backup you can't restore is 
+     not really a backup).
+
+==================================================================
+  END OF RESTORE GUIDE
+==================================================================
+
+For updates or additional help, refer back to your bot's help 
+menu inside Discord by typing:
+    !help
+

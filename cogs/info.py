@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands
 import os
 from typing import Optional
-from utils.helpers import load_json, format_duration
+from utils.helpers import aload_json
 
 WARNINGS_PATH = os.path.join("data", "warnings.json")
 
@@ -11,7 +11,8 @@ class Info(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @commands.command(name="userinfo", aliases=["ui", "whois", "user"])
+    @commands.hybrid_command(name="userinfo", aliases=["ui", "whois", "user"])
+    @commands.guild_only()
     async def userinfo(self, ctx: commands.Context, *, member: Optional[discord.Member] = None):
         """Displays detailed profile information and server history for a member."""
         target = member or ctx.author
@@ -40,10 +41,14 @@ class Info(commands.Cog):
             key_perms.append("Manage Messages")
         perms_str = ", ".join(key_perms) if key_perms else "Standard Member"
 
-        # Warning count from warnings.json
-        warn_data = load_json(WARNINGS_PATH, {})
-        user_warns = warn_data.get(str(ctx.guild.id), {}).get(str(target.id), [])
-        warn_count = len(user_warns)
+        # Moderation history is visible to administrators only.
+        show_warnings = bool(getattr(ctx.author.guild_permissions, "administrator", False))
+        warn_count = 0
+        if show_warnings:
+            warn_data = await aload_json(WARNINGS_PATH, {})
+            guild_warnings = warn_data.get(str(ctx.guild.id), {}) if isinstance(warn_data, dict) else {}
+            user_warns = guild_warnings.get(str(target.id), []) if isinstance(guild_warnings, dict) else []
+            warn_count = len(user_warns) if isinstance(user_warns, list) else 0
 
         embed = discord.Embed(
             title=f"👤 User Profile — {target.display_name}",
@@ -68,7 +73,8 @@ class Info(commands.Cog):
             )
 
         embed.add_field(name="⭐ Highest Role", value=target.top_role.mention, inline=True)
-        embed.add_field(name="⚠️ Warnings on File", value=f"**{warn_count}** warnings", inline=True)
+        if show_warnings:
+            embed.add_field(name="⚠️ Warnings on File", value=f"**{warn_count}** warnings", inline=True)
         embed.add_field(name="💎 Server Booster", value="Yes" if target.premium_since else "No", inline=True)
         embed.add_field(name="🛡️ Key Permissions", value=f"`{perms_str}`", inline=False)
         embed.add_field(name=f"🎭 Roles [{len(target.roles) - 1}]", value=roles_str, inline=False)
@@ -76,7 +82,8 @@ class Info(commands.Cog):
         embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=ctx.author.display_avatar.url)
         await ctx.send(embed=embed)
 
-    @commands.command(name="serverinfo", aliases=["si", "server", "guildinfo"])
+    @commands.hybrid_command(name="serverinfo", aliases=["si", "server", "guildinfo"])
+    @commands.guild_only()
     async def serverinfo(self, ctx: commands.Context):
         """Displays comprehensive server analytics and settings."""
         guild = ctx.guild
@@ -130,7 +137,8 @@ class Info(commands.Cog):
         embed.set_footer(text=f"Requested by {ctx.author.display_name}", icon_url=ctx.author.display_avatar.url)
         await ctx.send(embed=embed)
 
-    @commands.command(name="avatar", aliases=["av", "pfp"])
+    @commands.hybrid_command(name="avatar", aliases=["av", "pfp"])
+    @commands.guild_only()
     async def avatar(self, ctx: commands.Context, *, member: Optional[discord.Member] = None):
         """Displays a member's high-resolution avatar with download links."""
         target = member or ctx.author
@@ -145,5 +153,5 @@ class Info(commands.Cog):
         await ctx.send(embed=embed)
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Info(bot))

@@ -25,19 +25,39 @@ cookies.txt
 
 # PermBot runtime state and generated output
 data/*.json
+data/**/*.json
+data/*.json.corrupt-*
 data/*.tmp_*
+data/album_art/
 backups/
 .backups/
-art_cache/
 *.log
 patch.json
+Install_patch.py
 
-# Local media libraries (large/user-owned files)
+# Local media libraries (large/user-owned files). Listed in both cases for case-sensitive checkouts.
 music/
+Music/
 songs/
+Songs/
 audio/
+Audio/
 library/
+Library/
 local_music/
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.opus
+*.aac
+*.wma
+*.aiff
+
+# AI assistant session notes
+.remember/
+.claude/
 
 # Operating-system files
 .DS_Store

@@ -1,48 +1,32 @@
+"""Member voice utility commands."""
+
 import discord
 from discord.ext import commands
-import urllib.parse
-from typing import Optional
 
 
 class Utility(commands.Cog):
-    """General utility tools and interactive components."""
+    """General member tools that do not require administration for self-use."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @commands.hybrid_command(name="qr", description="Generates a scannable QR code image from text or URL.")
-    @commands.cooldown(1, 3, commands.BucketType.user)
-    async def qr_code(self, ctx: commands.Context, *, text_or_url: str):
-        encoded = urllib.parse.quote(text_or_url)
-        qr_api_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={encoded}"
-
-        embed = discord.Embed(
-            title="📱 QR Code Generated",
-            color=discord.Color.blue()
+    @commands.hybrid_command(name="kys", description="Disconnect yourself from voice, or an admin-selected member.")
+    @commands.guild_only()
+    @commands.bot_has_permissions(move_members=True)
+    async def kys(self, ctx: commands.Context, target: discord.Member | None = None) -> None:
+        if target is not None and target.id != ctx.author.id and not ctx.author.guild_permissions.administrator:
+            raise commands.MissingPermissions(["administrator"])
+        member = target or ctx.author
+        if not member.voice or not member.voice.channel:
+            await ctx.send(f"❌ **{discord.utils.escape_markdown(member.display_name)}** is not in voice.", ephemeral=ctx.interaction is not None)
+            return
+        await member.move_to(None, reason=f"Voice disconnect requested by {ctx.author} ({ctx.author.id})"[:512])
+        await ctx.send(
+            f"🔌 Disconnected **{discord.utils.escape_markdown(member.display_name)}** from voice.",
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        embed.set_image(url=qr_api_url)
-        embed.set_footer(text=f"Requested by {ctx.author.display_name}")
-        await ctx.send(embed=embed)
-
-    @commands.hybrid_command(name="kys", description="Disconnects yourself (or a target member if Admin) from voice.")
-    async def kys(self, ctx: commands.Context, target: Optional[discord.Member] = None):
-        guild = ctx.guild
-        if not guild:
-            return
-
-        is_admin = ctx.author.guild_permissions.administrator
-        member_to_disconnect = target if (target and is_admin) else ctx.author
-
-        if not member_to_disconnect.voice:
-            await ctx.send(f"❌ {member_to_disconnect.mention} is not in a voice channel.", ephemeral=True)
-            return
-
-        try:
-            await member_to_disconnect.move_to(None)
-            await ctx.send(f"{member_to_disconnect.mention} Took The Easy Way Out.")
-        except discord.Forbidden:
-            await ctx.send("❌ I do not have permission to disconnect members from voice.", ephemeral=True)
 
 
-async def setup(bot: commands.Bot):
+
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Utility(bot))

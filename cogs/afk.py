@@ -1,11 +1,13 @@
-import discord
-from discord.ext import commands
+"""Persistent AFK status with exact nickname restoration."""
+
 import os
-import asyncio
 import time
 from datetime import datetime, timezone
-from typing import Optional, Dict
-from utils.helpers import load_json, save_json, delete_after_delay
+
+import discord
+from discord.ext import commands
+
+from utils.helpers import aload_json, aupdate_json
 
 AFK_PATH = os.path.join("data", "afk.json")
 
@@ -13,111 +15,128 @@ AFK_PATH = os.path.join("data", "afk.json")
 class AFK(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # In-memory cooldown tracker to avoid mention-spam: {(guild_id, mentioned_user_id): last_alert_time}
-        self.mention_cooldowns: Dict[tuple, float] = {}
+        self.mention_cooldowns: dict[tuple[int, int], float] = {}
 
-    def get_afk_data(self) -> dict:
-        return load_json(AFK_PATH, {})
-
-    def save_afk_data(self, data: dict):
-        save_json(AFK_PATH, data)
-
-    @commands.command(name="afk")
-    async def set_afk(self, ctx: commands.Context, *, reason: Optional[str] = "AFK"):
-        """Sets your status to AFK. The bot will notify anyone who mentions you."""
-        data = self.get_afk_data()
-        gid = str(ctx.guild.id)
-        uid = str(ctx.author.id)
-
-        if gid not in data:
-            data[gid] = {}
-
-        data[gid][uid] = {
+    @commands.hybrid_command(name="afk", description="Set your AFK status and optional reason.")
+    @commands.guild_only()
+    async def set_afk(self, ctx: commands.Context, *, reason: str = "AFK") -> None:
+        reason = reason.strip()[:500] or "AFK"
+        guild_id = str(ctx.guild.id)
+        user_id = str(ctx.author.id)
+        current_nick = ctx.author.nick
+        if current_nick and current_nick.startswith("[AFK] "):
+            current_nick = current_nick.removeprefix("[AFK] ") or None
+        entry = {
             "reason": reason,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "display_name": ctx.author.display_name
+            "display_name": ctx.author.display_name,
+            "original_nick": current_nick,
         }
-        self.save_afk_data(data)
 
-        # Optional nickname tag: [AFK] Name
+        def set_status(data: dict) -> None:
+            guild_data = data.setdefault(guild_id, {})
+            if not isinstance(guild_data, dict):
+                data[guild_id] = guild_data = {}
+            previous = guild_data.get(user_id)
+            # Re-running !afk while already AFK must not record the "[AFK] ..." nick as the one to restore.
+            if isinstance(previous, dict) and "original_nick" in previous:
+                entry["original_nick"] = previous["original_nick"]
+            guild_data[user_id] = entry
+
+        await aupdate_json(AFK_PATH, set_status, {})
         try:
-            if not ctx.author.display_name.startswith("[AFK]"):
-                new_nick = f"[AFK] {ctx.author.display_name}"[:32]
-                await ctx.author.edit(nick=new_nick)
-        except Exception:
-            pass  # Ignored if bot lacks permission or target is server owner
+            if not ctx.author.display_name.startswith("[AFK] "):
+                await ctx.author.edit(nick=f"[AFK] {ctx.author.display_name}"[:32], reason="Member enabled AFK status")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
 
         embed = discord.Embed(
-            description=f"💤 {ctx.author.mention} is now **AFK**:\n*{reason}*",
-            color=discord.Color.blurple()
+            description=f"💤 **{discord.utils.escape_markdown(ctx.author.display_name)}** is now AFK:\n*{discord.utils.escape_markdown(reason)}*",
+            color=discord.Color.blurple(),
         )
-        msg = await ctx.send(embed=embed)
-        asyncio.create_task(delete_after_delay(msg, 10))
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), delete_after=10)
 
     @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
+    async def on_message(self, message: discord.Message) -> None:
         if not message.guild or message.author.bot:
             return
-
-        gid = str(message.guild.id)
+        guild_id = str(message.guild.id)
         author_id = str(message.author.id)
-        data = self.get_afk_data()
+        removed: dict | None = None
+        snapshot = await aload_json(AFK_PATH, {})
+        if not isinstance(snapshot, dict):
+            snapshot = {}
+        stored_guild = snapshot.get(guild_id, {})
+        if not isinstance(stored_guild, dict):
+            stored_guild = {}
+        is_afk_command = False
+        if author_id in stored_guild:
+            # Only parse the message as a command when the author is actually AFK.
+            command_context = await self.bot.get_context(message)
+            is_afk_command = bool(command_context.valid and command_context.command and command_context.command.qualified_name == "afk")
+        if not is_afk_command and author_id in stored_guild:
+            def clear_status(data: dict) -> dict | None:
+                guild_data = data.get(guild_id, {})
+                return guild_data.pop(author_id, None) if isinstance(guild_data, dict) else None
 
-        guild_data = data.get(gid, {})
+            removed = await aupdate_json(AFK_PATH, clear_status, {})
 
-        # 1. Check if the author is returning from AFK (ignore if they just ran !afk)
-        if author_id in guild_data and not message.content.strip().lower().startswith("!afk"):
-            afk_info = guild_data.pop(author_id)
-            self.save_afk_data(data)
-
-            # Try restoring nickname
+        if removed:
             try:
-                if message.author.display_name.startswith("[AFK] "):
-                    clean_nick = message.author.display_name.replace("[AFK] ", "")
-                    await message.author.edit(nick=clean_nick)
-            except Exception:
+                original_nick = removed.get("original_nick")
+                if "original_nick" not in removed and message.author.display_name.startswith("[AFK] "):
+                    original_nick = message.author.display_name.removeprefix("[AFK] ")
+                await message.author.edit(nick=original_nick, reason="Member returned from AFK")
+            except (discord.Forbidden, discord.HTTPException):
                 pass
-
-            # Calculate how long they were AFK
             try:
-                afk_time = datetime.fromisoformat(afk_info["timestamp"])
-                time_str = discord.utils.format_dt(afk_time, "R")
-            except Exception:
-                time_str = "a while ago"
-
-            welcome_msg = await message.channel.send(
-                f"👋 Welcome back {message.author.mention}! I removed your AFK status *(set {time_str})*."
+                afk_time = datetime.fromisoformat(str(removed["timestamp"]))
+                if afk_time.tzinfo is None:
+                    afk_time = afk_time.replace(tzinfo=timezone.utc)
+                time_text = discord.utils.format_dt(afk_time, "R")
+            except (KeyError, TypeError, ValueError):
+                time_text = "a while ago"
+            await message.channel.send(
+                f"👋 Welcome back {message.author.mention}! Your AFK status was set {time_text}.",
+                allowed_mentions=discord.AllowedMentions(users=[message.author]),
+                delete_after=8,
             )
-            asyncio.create_task(delete_after_delay(welcome_msg, 8))
 
-        # 2. Check if the message mentions any users who are currently AFK
-        if message.mentions and guild_data:
-            now = time.time()
-            for mentioned in message.mentions:
-                mid = str(mentioned.id)
-                if mid in guild_data and mentioned.id != message.author.id:
-                    # 10-second anti-spam cooldown per mentioned user
-                    cd_key = (message.guild.id, mentioned.id)
-                    if now - self.mention_cooldowns.get(cd_key, 0) < 10:
-                        continue
+        afk_data = await aload_json(AFK_PATH, {}) if removed else snapshot
+        guild_data = afk_data.get(guild_id, {}) if isinstance(afk_data, dict) else {}
+        if not isinstance(guild_data, dict) or not message.mentions or not guild_data:
+            return
+        now = time.monotonic()
+        # Forget expired cooldowns so the dict can't grow for the life of the process.
+        self.mention_cooldowns = {key: stamp for key, stamp in self.mention_cooldowns.items() if now - stamp < 10}
+        for mentioned in message.mentions:
+            member_id = str(mentioned.id)
+            if member_id not in guild_data or mentioned.id == message.author.id:
+                continue
+            cooldown_key = (message.guild.id, mentioned.id)
+            if now - self.mention_cooldowns.get(cooldown_key, 0.0) < 10:
+                continue
+            self.mention_cooldowns[cooldown_key] = now
+            info = guild_data[member_id]
+            if not isinstance(info, dict):
+                continue
+            reason = str(info.get("reason", "AFK"))[:500]
+            try:
+                afk_time = datetime.fromisoformat(str(info["timestamp"]))
+                if afk_time.tzinfo is None:
+                    afk_time = afk_time.replace(tzinfo=timezone.utc)
+                time_text = discord.utils.format_dt(afk_time, "R")
+            except (KeyError, TypeError, ValueError):
+                time_text = "earlier"
+            embed = discord.Embed(
+                description=(
+                    f"💤 **{discord.utils.escape_markdown(mentioned.display_name)}** is currently AFK:\n"
+                    f"*{discord.utils.escape_markdown(reason)}* — ({time_text})"
+                ),
+                color=discord.Color.gold(),
+            )
+            await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), delete_after=12)
 
-                    self.mention_cooldowns[cd_key] = now
-                    info = guild_data[mid]
-                    reason = info.get("reason", "AFK")
 
-                    try:
-                        afk_time = datetime.fromisoformat(info["timestamp"])
-                        time_str = discord.utils.format_dt(afk_time, "R")
-                    except Exception:
-                        time_str = "earlier"
-
-                    embed = discord.Embed(
-                        description=f"💤 **{mentioned.display_name}** is currently AFK:\n*{reason}* — ({time_str})",
-                        color=discord.Color.gold()
-                    )
-                    alert_msg = await message.channel.send(embed=embed)
-                    asyncio.create_task(delete_after_delay(alert_msg, 12))
-
-
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(AFK(bot))

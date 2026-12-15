@@ -105,12 +105,12 @@ def clean_song_name(raw_stem: str) -> str:
 
     # 5. Extract features using STRICT word boundaries
     features = []
-    feat_matches = re.finditer(r"[\(\[\{]\s*\b(?:with|ft\.?|feat\.?)\b\s+([^\)\]\}]+)[\)\]\}]", cleaned, re.IGNORECASE)
+    feat_matches = re.finditer(r"[\(\[\{]\s*(?:with\b|ft\.?|feat\.?)\s+([^\)\]\}]+)[\)\]\}]", cleaned, re.IGNORECASE)
     for m in feat_matches:
         feat_name = m.group(1).strip()
         if feat_name and feat_name.lower() not in [f.lower() for f in features]:
             features.append(feat_name)
-    cleaned = re.sub(r"[\(\[\{]\s*\b(?:with|ft\.?|feat\.?)\b\s+[^\)\]\}]+[\)\]\}]", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[\(\[\{]\s*(?:with\b|ft\.?|feat\.?)\s+[^\)\]\}]+[\)\]\}]", "", cleaned, flags=re.IGNORECASE)
 
     # 6. Check for inverted Artist - Title (e.g. "Song Name - Juice WRLD")
     inv_match = re.match(r"^(.*?)\s*[-_]?\s*Juice\s*(?:W(?:o)?r(?:l)?d)?\s*$", cleaned, re.IGNORECASE)
