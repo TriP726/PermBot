@@ -3,7 +3,7 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 from discord.ui import View, Select
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 
 # ==========================================
 # CATEGORY DEFINITIONS & COMMAND METADATA
@@ -17,7 +17,7 @@ HELP_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "admin_only": False,
         "commands": [
             ("!play / /play <query|file>", "Play a local track, search query, or attached audio/video file (up to 50MB)."),
-            ("!playnext / /playnext <query|file>", "Insert a track or attachment to play immediately after current song."),
+            ("!playnext / /playnext <query|file>", "Play a track, link, or attached file right after the current song (aliases: !pn, !playtop)."),
             ("!skip / /skip", "Skip the currently playing track to the next song in queue."),
             ("!pause / /pause", "Pause current audio playback."),
             ("!resume / /resume", "Resume paused audio playback."),
@@ -26,7 +26,7 @@ HELP_CATEGORIES: Dict[str, Dict[str, Any]] = {
             ("!nowplaying / /nowplaying (!np)", "Display rich player embed with progress bar, DSP, and status."),
             ("!queue / /queue", "View all tracks waiting in the current guild queue."),
             ("!shuffle / /shuffle [scope]", "Shuffle active queue, all library (`all`), or a specific folder name."),
-            ("!loop / /loop [mode]", "Toggle or set loop mode (`off`, `track`, `queue`)."),
+            ("!loop / /loop [mode]", "Set loop mode (`off`, `song`/`track`, `queue`); no mode toggles song loop."),
             ("!clear / /clear", "Clear all waiting tracks from the queue."),
             ("!remove / /remove <index>", "Remove a specific track by its position number in queue.")
         ]
@@ -127,7 +127,10 @@ HELP_CATEGORIES: Dict[str, Dict[str, Any]] = {
             ("!serverinfo / /serverinfo", "Display guild statistics, member count, boost level, and features."),
             ("!avatar / /avatar [@user]", "Display high-resolution avatar of a member."),
             ("!qrcode / /qrcode <text_or_url>", "Generate a dynamic scannable QR code image."),
-            ("!poll / /poll <question> | <opt1> | <opt2>", "Create an interactive reaction-based poll.")
+            ("!translate / /translate <language> [text]", "Translate the message you replied to (or the latest message, or your own text). Also on right-click → Apps → Translate."),
+            ("!poll / /poll <question> | <opt1> | <opt2>", "Create an interactive reaction-based poll."),
+            ("!mydata / /mydata", "Privately see everything the bot has stored about you."),
+            ("!deletemydata / /deletemydata", "Delete your playlists, favorites, AFK status, poll votes and event RSVPs.")
         ]
     },
     "admin": {
@@ -138,7 +141,8 @@ HELP_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "commands": [
             ("!247 / /247", "Toggle 24/7 voice persistence in current server."),
             ("!stats / /stats", "View hardware telemetry (CPU, RAM, Uptime, Python version, Latency)."),
-            ("!antiraid / /antiraid [on|off]", "Configure automatic join-burst raid mitigation."),
+            ("!raidshield / /raidshield [on|monitor|off|disable]", "Configure automatic join-burst raid mitigation."),
+            ("!automod / /automod [on|off]", "Configure automatic filters for invite links, mass mentions and message floods."),
             ("!backup / /backup", "Generate a compressed zip backup of bot data stores.")
         ]
     }
@@ -198,9 +202,17 @@ class HelpCategorySelect(Select):
 
 
 class HelpView(View):
-    def __init__(self, is_admin: bool):
+    def __init__(self, is_admin: bool, author_id: int):
         super().__init__(timeout=120)
+        self.author_id = author_id
         self.add_item(HelpCategorySelect(is_admin=is_admin))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # The menu is built for the invoker's permission level; don't let others browse an admin's menu.
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("❌ Run `/help` yourself to browse the command menu.", ephemeral=True)
+            return False
+        return True
 
     async def on_timeout(self):
         for item in self.children:
@@ -284,7 +296,7 @@ class General(commands.Cog):
             )
 
         embed.set_footer(text="Select a category below to explore • PermBot")
-        view = HelpView(is_admin=is_admin)
+        view = HelpView(is_admin=is_admin, author_id=ctx.author.id)
         await ctx.send(embed=embed, view=view)
 
     @commands.hybrid_command(name="ping", description="Check bot latency and Discord API heartbeat.")

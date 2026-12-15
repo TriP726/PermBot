@@ -1,225 +1,325 @@
-import discord
-from discord import app_commands
-from discord.ext import commands
-from datetime import datetime, timezone, timedelta
-import uuid
+"""Persistent server events in the America/New_York timezone."""
 
-from utils.helpers import load_json, save_json, generate_gcal_link, parse_eastern_datetime, parse_duration, parse_dt_flexible, EASTERN_TZ
+import asyncio
+import re
+import uuid
+from collections import defaultdict
+from datetime import timedelta
+from typing import Any
+
+import discord
+from discord.ext import commands
+
+from utils.helpers import (
+    EASTERN_TZ,
+    generate_gcal_link,
+    aupdate_json,
+    load_json,
+    parse_dt_flexible,
+    parse_duration,
+    parse_eastern_datetime,
+    safe_int,
+)
 
 EVENTS_FILE = "data/events.json"
+DEFAULT_EVENTS = {"events": {}}
+RSVP_STATUSES = ("going", "maybe", "declined")
+MAX_EVENTS_PER_GUILD = 200
+EVENT_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def get_events_data() -> dict[str, Any]:
+    data = load_json(EVENTS_FILE, DEFAULT_EVENTS)
+    if not isinstance(data, dict) or not isinstance(data.get("events"), dict):
+        return {"events": {}}
+    return data
+
+
+def attendee_text(values: list[str]) -> str:
+    shown = values[:20]
+    result = ", ".join(f"<@{user_id}>" for user_id in shown) or "None"
+    if len(values) > len(shown):
+        result += f"\n…and {len(values) - len(shown)} more"
+    return result[:1024]
+
 
 class EventRSVPView(discord.ui.View):
     def __init__(self, event_id: str):
         super().__init__(timeout=None)
         self.event_id = event_id
+        styles = {
+            "going": ("Going", "✅", discord.ButtonStyle.success),
+            "maybe": ("Maybe", "❔", discord.ButtonStyle.secondary),
+            "declined": ("Decline", "❌", discord.ButtonStyle.danger),
+        }
+        for status, (label, emoji, style) in styles.items():
+            button = discord.ui.Button(
+                label=label,
+                emoji=emoji,
+                style=style,
+                custom_id=f"permbot:event:{event_id}:{status}",
+            )
 
-    async def handle_rsvp(self, interaction: discord.Interaction, status: str):
-        data = load_json(EVENTS_FILE, {"events": {}})
-        events = data.get("events", {})
-        if self.event_id not in events:
-            return await interaction.response.send_message("❌ This event no longer exists.", ephemeral=True)
+            async def callback(interaction: discord.Interaction, selected: str = status) -> None:
+                await self.handle_rsvp(interaction, selected)
 
-        event = events[self.event_id]
-        user_id = str(interaction.user.id)
+            button.callback = callback
+            self.add_item(button)
 
-        for st in ["going", "maybe", "declined"]:
-            if user_id in event.get(st, []):
-                event[st].remove(user_id)
+    async def handle_rsvp(self, interaction: discord.Interaction, status: str) -> None:
+        if status not in RSVP_STATUSES or not interaction.guild:
+            await interaction.response.send_message("❌ Invalid RSVP action.", ephemeral=True)
+            return
 
-        event.setdefault(status, []).append(user_id)
-        save_json(EVENTS_FILE, data)
+        def set_rsvp(data: dict) -> dict[str, Any] | None:
+            events = data.setdefault("events", {})
+            if not isinstance(events, dict):
+                return None
+            event = events.get(self.event_id)
+            if not isinstance(event, dict) or safe_int(event.get("guild_id")) != interaction.guild_id:
+                return None
+            user_id = str(interaction.user.id)
+            for key in RSVP_STATUSES:
+                values = event.setdefault(key, [])
+                if not isinstance(values, list):
+                    event[key] = values = []
+                while user_id in values:
+                    values.remove(user_id)
+            event[status].append(user_id)
+            return {key: list(event[key]) for key in RSVP_STATUSES}
 
-        embed = interaction.message.embeds[0]
-        for i, field in enumerate(embed.fields):
-            if field.name.startswith("✅ Going"):
-                embed.set_field_at(i, name=f"✅ Going ({len(event.get('going', []))})", value=", ".join(f"<@{u}>" for u in event.get('going', [])) or "None", inline=True)
-            elif field.name.startswith("❔ Maybe"):
-                embed.set_field_at(i, name=f"❔ Maybe ({len(event.get('maybe', []))})", value=", ".join(f"<@{u}>" for u in event.get('maybe', [])) or "None", inline=True)
-            elif field.name.startswith("❌ Declined"):
-                embed.set_field_at(i, name=f"❌ Declined ({len(event.get('declined', []))})", value=", ".join(f"<@{u}>" for u in event.get('declined', [])) or "None", inline=True)
+        async with EVENT_LOCKS[self.event_id]:
+            attendees = await aupdate_json(EVENTS_FILE, set_rsvp, DEFAULT_EVENTS)
+            if attendees is None:
+                await interaction.response.send_message("❌ This event no longer exists in this server.", ephemeral=True)
+                return
+            if not interaction.message.embeds:
+                await interaction.response.send_message("✅ RSVP saved, but the original event embed is unavailable.", ephemeral=True)
+                return
+            embed = interaction.message.embeds[0]
+            labels = {"going": "✅ Going", "maybe": "❔ Maybe", "declined": "❌ Declined"}
+            for index, field in enumerate(embed.fields):
+                for key, label in labels.items():
+                    if field.name.startswith(label):
+                        embed.set_field_at(
+                            index,
+                            name=f"{label} ({len(attendees[key])})",
+                            value=attendee_text(attendees[key]),
+                            inline=True,
+                        )
+                        break
+            await interaction.response.edit_message(embed=embed, view=self)
 
-        await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="Going", style=discord.ButtonStyle.success, custom_id="rsvp_going", emoji="✅")
-    async def going_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.handle_rsvp(interaction, "going")
-
-    @discord.ui.button(label="Maybe", style=discord.ButtonStyle.secondary, custom_id="rsvp_maybe", emoji="❔")
-    async def maybe_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.handle_rsvp(interaction, "maybe")
-
-    @discord.ui.button(label="Decline", style=discord.ButtonStyle.danger, custom_id="rsvp_decline", emoji="❌")
-    async def decline_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.handle_rsvp(interaction, "declined")
-
-class EventDetailsModal(discord.ui.Modal, title="Create Server Event (USA EST)"):
-    title_input = discord.ui.TextInput(
-        label="Event Title",
-        placeholder="Clan Raid / Oil Rig / Game Night",
-        max_length=100,
-        required=True
-    )
+class EventDetailsModal(discord.ui.Modal, title="Create Server Event (US Eastern)"):
+    title_input = discord.ui.TextInput(label="Event Title", placeholder="Clan raid / Oil Rig / Game night", max_length=100)
     desc_input = discord.ui.TextInput(
         label="Description",
         style=discord.TextStyle.paragraph,
-        placeholder="Brief details, kits needed, voice channel...",
+        placeholder="Details, kits needed, voice channel…",
         max_length=1000,
-        required=False
+        required=False,
     )
     date_input = discord.ui.TextInput(
         label="Date",
         placeholder="Today, Tomorrow, Friday, or MM/DD/YYYY",
         default="Today",
         max_length=20,
-        required=True
     )
     time_input = discord.ui.TextInput(
-        label="Time (Eastern Standard Time / EST)",
-        placeholder="8:00 PM, 7:30pm, 19:00",
+        label="Time (US Eastern: EST/EDT)",
+        placeholder="8:00 PM, 7:30pm, or 19:00",
         default="8:00 PM",
         max_length=15,
-        required=True
     )
     duration_input = discord.ui.TextInput(
         label="Duration",
-        placeholder="2 hours, 90 mins, 1.5h",
+        placeholder="2 hours, 90 mins, or 1.5h",
         default="2 hours",
         max_length=15,
-        required=False
+        required=False,
     )
 
-    async def on_submit(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Events must be created in a server.", ephemeral=True)
+            return
         try:
             start_et = parse_eastern_datetime(self.date_input.value, self.time_input.value)
-        except Exception as e:
-            return await interaction.response.send_message(
-                f"❌ **Invalid Date/Time:** {e}\n\n"
-                "**Examples:**\n"
-                "• Date: `Today`, `Tomorrow`, `Friday`, `10/25/2026`\n"
-                "• Time: `8:00 PM`, `7:30pm`, `19:00` (EST/EDT)",
-                ephemeral=True
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ **Invalid date/time:** {exc}\nExamples: `Tomorrow` at `8:00 PM`, or `10/25/2026` at `19:00`.",
+                ephemeral=True,
             )
+            return
+        duration_text = self.duration_input.value.strip()
+        duration = parse_duration(duration_text) if duration_text else timedelta(hours=2)
+        if duration is None or duration.total_seconds() <= 0:
+            await interaction.response.send_message("❌ Invalid duration. Try `90m`, `2 hours`, or `1.5h`.", ephemeral=True)
+            return
+        if duration > timedelta(days=30):
+            await interaction.response.send_message("❌ Events cannot exceed 30 days.", ephemeral=True)
+            return
 
-        dur_parsed = parse_duration(self.duration_input.value)
-        duration_td = dur_parsed if dur_parsed else timedelta(hours=2)
-        end_et = start_et + duration_td
-
-        event_id = str(uuid.uuid4())[:8]
+        event_id = uuid.uuid4().hex[:12]
         title = self.title_input.value.strip()
-        desc = self.desc_input.value.strip() or "No description provided."
-
-        gcal_url = generate_gcal_link(title, desc, start_et, end_et)
-
-        data = load_json(EVENTS_FILE, {"events": {}})
-        data.setdefault("events", {})[event_id] = {
+        if not title:
+            await interaction.response.send_message("❌ Event title cannot be blank.", ephemeral=True)
+            return
+        description = self.desc_input.value.strip() or "No description provided."
+        end_et = start_et + duration
+        event = {
             "id": event_id,
             "guild_id": interaction.guild_id,
             "creator_id": interaction.user.id,
             "title": title,
-            "description": desc,
+            "description": description,
             "start_iso": start_et.isoformat(),
             "end_iso": end_et.isoformat(),
             "going": [str(interaction.user.id)],
             "maybe": [],
-            "declined": []
+            "declined": [],
         }
-        save_json(EVENTS_FILE, data)
 
-        ts = int(start_et.timestamp())
-        est_formatted = start_et.strftime("%a, %b %d @ %I:%M %p %Z")
-        dur_str = f"{int(duration_td.total_seconds() // 3600)}h {(int(duration_td.total_seconds() % 3600) // 60)}m".replace(" 0m", "").strip()
+        def add_event(data: dict) -> bool:
+            events = data.setdefault("events", {})
+            if not isinstance(events, dict):
+                data["events"] = events = {}
+            guild_count = sum(
+                1 for existing in events.values()
+                if isinstance(existing, dict) and safe_int(existing.get("guild_id")) == interaction.guild_id
+            )
+            if guild_count >= MAX_EVENTS_PER_GUILD:
+                return False
+            events[event_id] = event
+            return True
 
-        embed = discord.Embed(title=f"📅 {title}", description=desc, color=0x3498db)
-        embed.add_field(name="⏰ Start Time (Local)", value=f"<t:{ts}:F> (<t:{ts}:R>)", inline=False)
-        embed.add_field(name="🇺🇸 Eastern Time", value=f"`{est_formatted}`", inline=True)
-        embed.add_field(name="⏳ Duration", value=f"`{dur_str or '2h'}`", inline=True)
-        embed.add_field(name="✅ Going (1)", value=f"<@{interaction.user.id}>", inline=True)
-        embed.add_field(name="❔ Maybe (0)", value="None", inline=True)
-        embed.add_field(name="❌ Declined (0)", value="None", inline=True)
-        embed.add_field(name="🔗 Add to Calendar", value=f"[Add to Google Calendar]({gcal_url})", inline=False)
+        if not await aupdate_json(EVENTS_FILE, add_event, DEFAULT_EVENTS):
+            await interaction.response.send_message(
+                f"❌ This server already has {MAX_EVENTS_PER_GUILD} saved events. Delete old events first.",
+                ephemeral=True,
+            )
+            return
+        timestamp = int(start_et.timestamp())
+        hours, remainder = divmod(int(duration.total_seconds()), 3600)
+        minutes = remainder // 60
+        duration_display = " ".join(part for part in (f"{hours}h" if hours else "", f"{minutes}m" if minutes else "") if part) or "<1m"
+        calendar_url = generate_gcal_link(title, description, start_et, end_et)
+        embed = discord.Embed(title=f"📅 {title}", description=description, color=discord.Color.blurple())
+        embed.add_field(name="⏰ Start Time", value=f"<t:{timestamp}:F> (<t:{timestamp}:R>)", inline=False)
+        embed.add_field(name="🇺🇸 US Eastern", value=f"`{start_et.strftime('%a, %b %d @ %I:%M %p %Z')}`")
+        embed.add_field(name="⏳ Duration", value=f"`{duration_display}`")
+        embed.add_field(name="✅ Going (1)", value=f"<@{interaction.user.id}>")
+        embed.add_field(name="❔ Maybe (0)", value="None")
+        embed.add_field(name="❌ Declined (0)", value="None")
+        embed.add_field(name="🔗 Calendar", value=f"[Add to Google Calendar]({calendar_url})", inline=False)
         embed.set_footer(text=f"Event ID: {event_id} • Created by {interaction.user.display_name}")
+        await interaction.response.send_message(
+            embed=embed,
+            view=EventRSVPView(event_id),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
-        view = EventRSVPView(event_id=event_id)
-        await interaction.response.send_message(embed=embed, view=view)
 
 class EventsCog(commands.Cog, name="Events"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @commands.Cog.listener()
-    async def on_ready(self):
-        data = load_json(EVENTS_FILE, {"events": {}})
-        for event_id in data.get("events", {}):
-            self.bot.add_view(EventRSVPView(event_id))
+    async def cog_load(self) -> None:
+        for event_id in get_events_data()["events"]:
+            event_id = str(event_id)
+            if re.fullmatch(r"[0-9a-f]{12}", event_id):
+                self.bot.add_view(EventRSVPView(event_id))
 
     @commands.hybrid_group(name="event", description="Manage server events in US Eastern Time.", fallback="help")
     @commands.guild_only()
-    async def event_group(self, ctx: commands.Context):
-        embed = discord.Embed(title="📅 US Eastern Event Manager", color=0x3498db)
-        embed.add_field(name="`!event create` / `/event create`", value="Opens the EST event setup form.", inline=False)
-        embed.add_field(name="`!event list` / `/event list`", value="Lists all scheduled events.", inline=False)
-        embed.add_field(name="`!event delete <id>` / `/event delete <id>`", value="Deletes a scheduled event.", inline=False)
-        await ctx.reply(embed=embed, ephemeral=True)
+    async def event_group(self, ctx: commands.Context) -> None:
+        embed = discord.Embed(title="📅 US Eastern Event Manager", color=discord.Color.blurple())
+        embed.add_field(name="Create", value="`!event create` / `/event create`", inline=False)
+        embed.add_field(name="List", value="`!event list` / `/event list`", inline=False)
+        embed.add_field(name="Delete", value="`!event delete <id>` / `/event delete <id>`", inline=False)
+        await ctx.send(embed=embed, ephemeral=ctx.interaction is not None)
 
-    @event_group.command(name="create", description="Create a new server event (EST timezone).")
-    @commands.guild_only()
-    async def event_create(self, ctx: commands.Context):
+    @event_group.command(name="create", description="Create a server event in US Eastern time.")
+    async def event_create(self, ctx: commands.Context) -> None:
         if ctx.interaction:
             await ctx.interaction.response.send_modal(EventDetailsModal())
-        else:
-            view = discord.ui.View()
-            btn = discord.ui.Button(label="Open Event Form (EST)", style=discord.ButtonStyle.primary, emoji="📝")
+            return
+        view = discord.ui.View(timeout=180)
+        button = discord.ui.Button(label="Open Event Form (US Eastern)", style=discord.ButtonStyle.primary, emoji="📝")
 
-            async def btn_callback(interaction: discord.Interaction):
-                if interaction.user.id != ctx.author.id:
-                    return await interaction.response.send_message("❌ This button is not for you.", ephemeral=True)
-                await interaction.response.send_modal(EventDetailsModal())
+        async def button_callback(interaction: discord.Interaction) -> None:
+            if interaction.user.id != ctx.author.id or interaction.guild_id != ctx.guild.id:
+                await interaction.response.send_message("❌ This event form belongs to another user.", ephemeral=True)
+                return
+            await interaction.response.send_modal(EventDetailsModal())
 
-            btn.callback = btn_callback
-            view.add_item(btn)
-            await ctx.reply("Click below to schedule your event in **US Eastern Time (EST)**:", view=view)
+        button.callback = button_callback
+        view.add_item(button)
+        await ctx.send("Click below to schedule your event in **US Eastern Time**:", view=view)
 
-    @event_group.command(name="list", description="List all scheduled server events.")
-    @commands.guild_only()
-    async def event_list(self, ctx: commands.Context):
-        data = load_json(EVENTS_FILE, {"events": {}})
-        events = data.get("events", {})
-        guild_events = [e for e in events.values() if e.get("guild_id") == ctx.guild.id]
-
+    @event_group.command(name="list", description="List scheduled events in this server.")
+    async def event_list(self, ctx: commands.Context) -> None:
+        events = get_events_data()["events"]
+        guild_events = [event for event in events.values() if isinstance(event, dict) and safe_int(event.get("guild_id")) == ctx.guild.id]
         if not guild_events:
-            return await ctx.reply("📅 No events are currently scheduled.", ephemeral=True)
-
-        embed = discord.Embed(title=f"📅 Scheduled Events ({len(guild_events)})", color=0x3498db)
-        for ev in guild_events[:10]:
-            st = parse_dt_flexible(ev.get("start_iso"))
-            ts = int(st.timestamp())
-            est_str = st.strftime("%b %d @ %I:%M %p %Z")
-            going_cnt = len(ev.get("going", []))
+            await ctx.send("📅 No events are currently scheduled.", ephemeral=ctx.interaction is not None)
+            return
+        valid_events = []
+        for event in guild_events:
+            try:
+                start = parse_dt_flexible(event.get("start_iso")).astimezone(EASTERN_TZ)
+            except ValueError:
+                continue
+            valid_events.append((start, event))
+        valid_events.sort(key=lambda item: item[0])
+        if not valid_events:
+            await ctx.send("📅 No valid scheduled events were found.", ephemeral=ctx.interaction is not None)
+            return
+        embed = discord.Embed(title=f"📅 Scheduled Events ({len(valid_events)})", color=discord.Color.blurple())
+        for start, event in valid_events[:10]:
+            timestamp = int(start.timestamp())
+            title = str(event.get("title", "Untitled"))[:100]
+            description = str(event.get("description", ""))[:100]
+            event_id = str(event.get("id", "?"))[:20]
             embed.add_field(
-                name=f"{ev['title']} (ID: `{ev['id']}`)",
-                value=f"⏰ <t:{ts}:F> (<t:{ts}:R>)\n🇺🇸 **EST:** `{est_str}`\n👥 **Going:** {going_cnt}\n📝 {ev['description'][:100]}",
-                inline=False
+                name=f"{title} (ID: `{event_id}`)"[:256],
+                value=(
+                    f"⏰ <t:{timestamp}:F> (<t:{timestamp}:R>)\n"
+                    f"🇺🇸 **Eastern:** `{start.strftime('%b %d @ %I:%M %p %Z')}`\n"
+                    f"👥 **Going:** {len(event.get('going', [])) if isinstance(event.get('going'), list) else 0}\n📝 {description}"
+                ),
+                inline=False,
             )
-        await ctx.reply(embed=embed)
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    @event_group.command(name="delete", description="Delete an event by ID.")
-    @commands.guild_only()
-    async def event_delete(self, ctx: commands.Context, event_id: str):
-        data = load_json(EVENTS_FILE, {"events": {}})
-        events = data.get("events", {})
-        if event_id not in events:
-            return await ctx.reply(f"❌ No event found with ID `{event_id}`.", ephemeral=True)
+    @event_group.command(name="delete", description="Delete an event you created; administrators can delete any local event.")
+    async def event_delete(self, ctx: commands.Context, event_id: str) -> None:
+        clean_id = event_id.strip().casefold()
 
-        ev = events[event_id]
-        is_creator = ev.get("creator_id") == ctx.author.id
-        is_admin = ctx.author.guild_permissions.administrator
+        def delete_event(data: dict) -> str:
+            events = data.setdefault("events", {})
+            if not isinstance(events, dict):
+                return "missing"
+            event = events.get(clean_id)
+            if not isinstance(event, dict) or safe_int(event.get("guild_id")) != ctx.guild.id:
+                return "missing"
+            if safe_int(event.get("creator_id")) != ctx.author.id and not ctx.author.guild_permissions.administrator:
+                return "forbidden"
+            del events[clean_id]
+            return "deleted"
 
-        if not (is_creator or is_admin):
-            return await ctx.reply("❌ You can only delete events you created unless you are an Administrator.", ephemeral=True)
+        async with EVENT_LOCKS[clean_id]:
+            outcome = await aupdate_json(EVENTS_FILE, delete_event, DEFAULT_EVENTS)
+        if outcome == "deleted":
+            EVENT_LOCKS.pop(clean_id, None)
+        if outcome == "missing":
+            await ctx.send("❌ No event with that ID exists in this server.", ephemeral=True)
+        elif outcome == "forbidden":
+            await ctx.send("❌ Only the creator or an administrator can delete that event.", ephemeral=True)
+        else:
+            await ctx.send(f"✅ Deleted event `{clean_id}`.")
 
-        del events[event_id]
-        save_json(EVENTS_FILE, data)
-        await ctx.reply(f"✅ Successfully deleted event `{event_id}`.")
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(EventsCog(bot))

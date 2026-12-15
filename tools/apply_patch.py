@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent  # the repository root (this script lives in tools/)
 PATCH_FILE = ROOT / "patch.json"
 BACKUP_ROOT = ROOT / ".backups"
 

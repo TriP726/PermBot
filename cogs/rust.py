@@ -1,24 +1,30 @@
 import math
 import asyncio
+import re
+import time
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Literal, Dict, Any, List
+from typing import Optional, Dict, Any
 import discord
 from discord.ext import commands
 from discord import app_commands
 from discord.ui import View, Button, Select, Modal, TextInput
 
-from utils.helpers import load_json, save_json
+from utils.helpers import load_json, safe_int, aupdate_json
 
 RUST_DATA_FILE = "data/rust_data.json"
 
-def get_rust_data() -> Dict[str, Any]:
-    return load_json(RUST_DATA_FILE, default={
-        "guilds": {},       # guild_id: {"main_server": str, "raid_role_id": int}
-        "targets": {}       # guild_id: {target_id: {"name": str, "grid": str, "boom": str, "notes": str, "author": str}}
-    })
+RUST_DEFAULT = {"guilds": {}, "targets": {}}
 
-def save_rust_data(data: Dict[str, Any]):
-    save_json(RUST_DATA_FILE, data)
+
+def get_rust_data() -> Dict[str, Any]:
+    data = load_json(RUST_DATA_FILE, default=RUST_DEFAULT)
+    if not isinstance(data, dict):
+        return {"guilds": {}, "targets": {}}
+    if not isinstance(data.get("guilds"), dict):
+        data["guilds"] = {}
+    if not isinstance(data.get("targets"), dict):
+        data["targets"] = {}
+    return data
 
 
 # ==========================================
@@ -214,10 +220,11 @@ class CustomQuantityModal(Modal, title="Set Custom Quantity"):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            val = int(self.qty_input.value.strip())
-            self.parent_view.quantity = max(1, val)
+            value = int(self.qty_input.value.strip())
         except ValueError:
-            pass
+            await interaction.response.send_message("❌ Quantity must be a whole number.", ephemeral=True)
+            return
+        self.parent_view.quantity = max(1, min(9_999, value))
         self.parent_view.update_components()
         await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
 
@@ -332,24 +339,47 @@ class RaidAlertModal(Modal, title="🚨 Sound Emergency Raid Alarm"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild or not interaction.channel:
+            await interaction.response.send_message("❌ Raid alerts must be sent in a server channel.", ephemeral=True)
+            return
+        grid = self.grid.value.strip().upper()
+        situation = self.situation.value.strip()
+        if not re.fullmatch(r"[A-Z]{1,2}[0-9]{1,2}", grid):
+            await interaction.response.send_message("❌ Enter a valid Rust Console grid such as `M14` or `G7`.", ephemeral=True)
+            return
+        if len(situation) < 3:
+            await interaction.response.send_message("❌ Add a short description of the raid situation.", ephemeral=True)
+            return
+        cog = interaction.client.get_cog("Rust")
+        if not cog or not await cog.claim_raid_alert(interaction.guild_id):
+            await interaction.response.send_message("⏳ A raid alert was sent recently. Wait 60 seconds before sending another.", ephemeral=True)
+            return
         await interaction.response.defer()
         data = get_rust_data()
-        g_id = str(interaction.guild_id)
-
-        role_id = data["guilds"].get(g_id, {}).get("raid_role_id")
-        ping = f"<@&{role_id}>" if role_id else "@everyone"
-        server = data["guilds"].get(g_id, {}).get("main_server", "Official Server")
-
+        config = data["guilds"].get(str(interaction.guild_id), {})
+        if not isinstance(config, dict):
+            config = {}
+        role_id = safe_int(config.get("raid_role_id"))
+        role = interaction.guild.get_role(role_id) if role_id else None
+        if role and role.is_default():
+            role = None
+        server = str(config.get("main_server", "Official Rust Console server")).replace("`", "'")[:100]
         embed = discord.Embed(
-            title="🚨🚨 CLAN BASE UNDER RAID ALERT 🚨🚨",
-            description=f"🗺️ **GRID COORDINATE:** `{self.grid.value.upper()}`\n"
-                        f"🎮 **SERVER:** `{server}`\n"
-                        f"👤 **CALLER:** {interaction.user.mention}\n\n"
-                        f"⚠️ **TACTICAL INTEL:**\n{self.situation.value}",
-            color=discord.Color.dark_red()
+            title="🚨 CLAN BASE UNDER RAID ALERT 🚨",
+            description=(
+                f"🗺️ **GRID:** `{grid}`\n🎮 **RUST CONSOLE SERVER:** `{server}`\n"
+                f"👤 **CALLER:** {interaction.user.mention}\n\n⚠️ **TACTICAL INTEL:**\n{situation[:1000]}"
+            ),
+            color=discord.Color.dark_red(),
         )
-        embed.set_footer(text="CONSOLE CLAN OPERATIONS CENTER • GET ON IMMEDIATELY")
-        await interaction.channel.send(content=f"⚠️ {ping} **CLAN BASE ACTIVE RAID ALERT IN GRID {self.grid.value.upper()}!**", embed=embed)
+        embed.set_footer(text="RUST CONSOLE CLAN OPERATIONS • RESPOND IMMEDIATELY")
+        content = f"⚠️ **CLAN BASE ACTIVE RAID ALERT IN GRID {grid}!**"
+        allowed = discord.AllowedMentions.none()
+        if role:
+            content = f"⚠️ {role.mention} **CLAN BASE ACTIVE RAID ALERT IN GRID {grid}!**"
+            allowed = discord.AllowedMentions(users=False, roles=[role], everyone=False)
+        await interaction.channel.send(content=content, embed=embed, allowed_mentions=allowed)
+
 
 
 # ==========================================
@@ -368,19 +398,40 @@ class AddTargetModal(Modal, title="Scout Enemy Raid Target"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        data = get_rust_data()
-        g_id = str(interaction.guild_id)
-        targets = data["targets"].setdefault(g_id, {})
-
-        tid = str(len(targets) + 1)
-        targets[tid] = {
-            "name": self.target_name.value,
-            "grid": self.grid.value.upper(),
-            "boom": self.boom_estimate.value,
-            "notes": self.notes.value or "None provided",
-            "author": interaction.user.display_name
+        if not interaction.guild:
+            await interaction.response.send_message("❌ Targets must be logged in a server.", ephemeral=True)
+            return
+        guild_id = str(interaction.guild_id)
+        grid = self.grid.value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{1,2}[0-9]{1,2}", grid):
+            await interaction.response.send_message("❌ Enter a valid Rust Console grid such as `L14`.", ephemeral=True)
+            return
+        target_record = {
+            "name": self.target_name.value.strip()[:100],
+            "grid": grid,
+            "boom": self.boom_estimate.value.strip()[:100],
+            "notes": (self.notes.value.strip() or "None provided")[:1000],
+            "author": interaction.user.display_name[:100],
         }
-        save_rust_data(data)
+
+        def add_target(data: dict) -> str | None:
+            all_targets = data.setdefault("targets", {})
+            if not isinstance(all_targets, dict):
+                data["targets"] = all_targets = {}
+            targets = all_targets.setdefault(guild_id, {})
+            if not isinstance(targets, dict):
+                all_targets[guild_id] = targets = {}
+            if len(targets) >= 100:
+                return None
+            numeric_ids = [safe_int(key) for key in targets if str(key).isdigit()]
+            target_id = str(max(numeric_ids, default=0) + 1)
+            targets[target_id] = target_record
+            return target_id
+
+        tid = await aupdate_json(RUST_DATA_FILE, add_target, RUST_DEFAULT)
+        if tid is None:
+            await interaction.response.send_message("❌ This server's target dossier is full (100 entries).", ephemeral=True)
+            return
 
         embed = discord.Embed(
             title=f"🎯 Target #{tid} Logged: {self.target_name.value}",
@@ -448,16 +499,30 @@ class RustMainHubView(View):
     async def on_target_list(self, interaction: discord.Interaction, button: Button):
         data = get_rust_data()
         targets = data["targets"].get(str(interaction.guild_id), {})
-        if not targets:
+        if not isinstance(targets, dict) or not targets:
             return await interaction.response.send_message("📂 No raid targets are currently recorded in the dossier.", ephemeral=True)
 
         embed = discord.Embed(title="🎯 Active Enemy Raid Target Dossier", color=discord.Color.dark_red())
-        for tid, t in targets.items():
+        displayed = 0
+        for tid, target in targets.items():
+            if not isinstance(target, dict):
+                continue
+            name = str(target.get("name", "Unknown"))[:80]
+            grid = str(target.get("grid", "?"))[:5]
+            boom = str(target.get("boom", "Unknown"))[:100]
+            notes = str(target.get("notes", "None"))[:700]
+            author = str(target.get("author", "Member"))[:100]
             embed.add_field(
-                name=f"#{tid} • {t['name']} (Grid: `{t['grid']}`)",
-                value=f"💥 **Estimated Boom:** `{t['boom']}`\n📝 **Notes:** {t['notes']}\n👤 *Scouted by {t.get('author', 'Member')}*",
-                inline=False
+                name=f"#{tid} • {name} (Grid: `{grid}`)"[:256],
+                value=f"💥 **Estimated Boom:** `{boom}`\n📝 **Notes:** {notes}\n👤 *Scouted by {author}*"[:1024],
+                inline=False,
             )
+            displayed += 1
+            if displayed >= 25:
+                break
+        if displayed == 0:
+            await interaction.response.send_message("📂 No valid raid targets are currently recorded.", ephemeral=True)
+            return
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -468,6 +533,16 @@ class RustMainHubView(View):
 class Rust(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.raid_alert_times: dict[int, float] = {}
+        self.raid_alert_lock = asyncio.Lock()
+
+    async def claim_raid_alert(self, guild_id: int) -> bool:
+        async with self.raid_alert_lock:
+            now = time.monotonic()
+            if now - self.raid_alert_times.get(guild_id, 0.0) < 60:
+                return False
+            self.raid_alert_times[guild_id] = now
+            return True
 
     async def cog_load(self):
         self.bot.add_view(RustMainHubView())
@@ -476,6 +551,7 @@ class Rust(commands.Cog):
     # MAIN HUB COMMAND
     # ---------------------------------------------------------
     @commands.hybrid_command(name="rust", description="Launch the interactive Rust Console Clan Hub.")
+    @commands.guild_only()
     async def rust(self, ctx: commands.Context):
         view = RustMainHubView()
         embed = view.build_hub_embed(ctx.guild)
@@ -485,23 +561,38 @@ class Rust(commands.Cog):
     # HYBRID INTERACTIVE COMMANDS
     # ---------------------------------------------------------
     @commands.hybrid_command(name="raidcalc", description="Dynamic door, wall & boom calculator.")
+    @commands.guild_only()
     async def raidcalc(self, ctx: commands.Context):
         view = RaidCalcView()
         await ctx.send(embed=view.build_embed(), view=view)
 
     @commands.hybrid_command(name="craft", description="Calculate sulfur & GP craft costs dynamically.")
+    @commands.guild_only()
     async def craft(self, ctx: commands.Context):
         view = CraftConverterView()
         await ctx.send(embed=view.build_embed(), view=view)
 
     @commands.hybrid_command(name="raidalert", description="Launch the emergency base raid alarm.")
+    @commands.guild_only()
     async def raidalert(self, ctx: commands.Context):
         if ctx.interaction:
             await ctx.interaction.response.send_modal(RaidAlertModal())
-        else:
-            await ctx.send("💡 Please use `/raidalert` to sound the alarm via interactive pop-up.")
+            return
+        view = discord.ui.View(timeout=180)
+        button = discord.ui.Button(label="Open Raid Alert Form", emoji="🚨", style=discord.ButtonStyle.danger)
+
+        async def open_modal(interaction: discord.Interaction) -> None:
+            if interaction.user.id != ctx.author.id or interaction.guild_id != ctx.guild.id:
+                await interaction.response.send_message("❌ This raid-alert form belongs to another member.", ephemeral=True)
+                return
+            await interaction.response.send_modal(RaidAlertModal())
+
+        button.callback = open_modal
+        view.add_item(button)
+        await ctx.send("Open the Rust Console emergency raid-alert form:", view=view)
 
     @commands.hybrid_command(name="rcewipe", description="Show official D11 wipe schedules and times.")
+    @commands.guild_only()
     async def rcewipe(self, ctx: commands.Context):
         w_ts = get_rce_wipe_timestamp("weekly")
         m_ts = get_rce_wipe_timestamp("monthly")
@@ -515,24 +606,38 @@ class Rust(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="rcesetup", description="Configure main RCE server and raid alert ping role.")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         main_server="Name of the main server your clan plays on",
         raid_role="Role to ping during emergency raid alerts (optional)"
     )
     async def rcesetup(self, ctx: commands.Context, main_server: str, raid_role: Optional[discord.Role] = None):
-        data = get_rust_data()
-        g_id = str(ctx.guild.id)
+        guild_id = str(ctx.guild.id)
+        server_name = " ".join(main_server.replace("`", "'").split())[:100]
+        if not server_name:
+            raise commands.BadArgument("Main server name cannot be empty.")
+        if raid_role and raid_role.is_default():
+            raise commands.BadArgument("Choose a clan role, not @everyone.")
 
-        data["guilds"].setdefault(g_id, {})
-        data["guilds"][g_id]["main_server"] = main_server
-        if raid_role:
-            data["guilds"][g_id]["raid_role_id"] = raid_role.id
-        save_rust_data(data)
+        def save_settings(data: dict) -> None:
+            guilds = data.setdefault("guilds", {})
+            if not isinstance(guilds, dict):
+                data["guilds"] = guilds = {}
+            settings = guilds.setdefault(guild_id, {})
+            if not isinstance(settings, dict):
+                guilds[guild_id] = settings = {}
+            settings["main_server"] = server_name
+            settings["raid_role_id"] = raid_role.id if raid_role else None
 
-        role_str = raid_role.mention if raid_role else "@everyone"
-        await ctx.send(f"✅ RCE Clan settings updated!\n• **Main Server:** `{main_server}`\n• **Raid Ping Role:** {role_str}")
+        await aupdate_json(RUST_DATA_FILE, save_settings, RUST_DEFAULT)
+        role_name = raid_role.name if raid_role else "No ping role"
+        await ctx.send(
+            f"✅ Rust Console settings updated!\n• **Main Server:** `{server_name}`\n• **Raid Ping Role:** **{discord.utils.escape_markdown(role_name)}**",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Rust(bot))

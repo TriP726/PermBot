@@ -1,12 +1,15 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 import asyncio
+import re
 import traceback
 import signal
 import sys
 import time
 from datetime import datetime, timezone
-from utils.helpers import load_json, save_json, log
+from pathlib import Path
+from utils.helpers import load_json, update_json, log
 
 CATEGORY_ONLINE = "🟢・PermBot"
 CATEGORY_OFFLINE = "🔴・PermBot"
@@ -16,6 +19,17 @@ RATELIMIT_FILE = "data/status_ratelimit.json"
 # Discord's strict bucket: 2 renames per 10 minutes (600 seconds)
 RENAME_WINDOW_SECONDS = 600
 RENAME_MAX_ATTEMPTS = 2
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def scrub_paths(text: str) -> str:
+    """Hide the operator's local file layout before a traceback is posted to a server channel."""
+    for actual, replacement in ((PROJECT_ROOT, "<bot>"), (Path.home(), "~")):
+        spellings = {str(actual), str(actual).replace("\\", "/"), str(actual).replace("/", "\\")}
+        for spelling in spellings:
+            text = re.sub(re.escape(spelling), replacement, text, flags=re.IGNORECASE)
+    return text
 
 
 class StatusManager(commands.Cog):
@@ -32,18 +46,20 @@ class StatusManager(commands.Cog):
     def _get_rename_history(self, guild_id: int) -> list[float]:
         """Loads persistent rename timestamps from disk."""
         data = load_json(RATELIMIT_FILE, default={})
-        return data.get(str(guild_id), [])
+        history = data.get(str(guild_id), []) if isinstance(data, dict) else []
+        return [value for value in history if isinstance(value, (int, float))] if isinstance(history, list) else []
 
     def _record_rename(self, guild_id: int):
         """Records a successful rename timestamp to disk."""
-        data = load_json(RATELIMIT_FILE, default={})
-        history = data.get(str(guild_id), [])
         now = time.time()
-        # Keep only timestamps within the 10-minute window
-        history = [ts for ts in history if now - ts < RENAME_WINDOW_SECONDS]
-        history.append(now)
-        data[str(guild_id)] = history
-        save_json(RATELIMIT_FILE, data)
+
+        def record(data: dict) -> None:
+            history = data.get(str(guild_id), [])
+            history = [timestamp for timestamp in history if isinstance(timestamp, (int, float)) and now - timestamp < RENAME_WINDOW_SECONDS]
+            history.append(now)
+            data[str(guild_id)] = history
+
+        update_json(RATELIMIT_FILE, record, {})
 
     def _can_rename(self, guild_id: int) -> tuple[bool, int]:
         """Checks if a category can be renamed without hitting Discord 429."""
@@ -95,7 +111,7 @@ class StatusManager(commands.Cog):
                         self._record_rename(guild.id)
                     except discord.HTTPException as e:
                         if e.status == 429:
-                            log.warning(f"[StatusManager] Category rename skipped (Discord 429 rate limit active).")
+                            log.warning("[StatusManager] Category rename skipped (Discord 429 rate limit active).")
                 else:
                     log.info(f"[StatusManager] Skipping category rename in '{guild.name}' (Rate limit cooldown: {wait_time}s remaining).")
 
@@ -123,6 +139,31 @@ class StatusManager(commands.Cog):
                 )
             except (discord.Forbidden, discord.HTTPException):
                 return
+        else:
+            # Never write tracebacks into a pre-existing public channel.
+            try:
+                public_overwrite = error_channel.overwrites_for(guild.default_role)
+                if public_overwrite.view_channel is not False or public_overwrite.send_messages is not False:
+                    await error_channel.set_permissions(
+                        guild.default_role,
+                        view_channel=False,
+                        send_messages=False,
+                        reason="Protect PermBot error logs",
+                    )
+                if guild.me:
+                    bot_overwrite = error_channel.overwrites_for(guild.me)
+                    if bot_overwrite.view_channel is not True or bot_overwrite.send_messages is not True:
+                        await error_channel.set_permissions(
+                            guild.me,
+                            view_channel=True,
+                            send_messages=True,
+                            embed_links=True,
+                            attach_files=True,
+                            reason="Permit PermBot error logging",
+                        )
+            except (discord.Forbidden, discord.HTTPException):
+                log.warning(f"Error channel in guild {guild.id} could not be made private; logging is disabled there.")
+                return
 
         self._error_channels[guild.id] = error_channel
 
@@ -141,8 +182,8 @@ class StatusManager(commands.Cog):
             try:
                 signal.signal(signal.SIGINT, _win_signal)
                 signal.signal(signal.SIGTERM, _win_signal)
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                log.debug("SIGTERM handler registration was unavailable on this platform.")
 
     async def _graceful_shutdown(self):
         for guild in self.bot.guilds:
@@ -160,12 +201,14 @@ class StatusManager(commands.Cog):
                         pass
         await self.bot.close()
 
-    @commands.hybrid_command(name="shutdown", description="Gracefully shuts down PermBot (Admin only).")
+    @commands.hybrid_command(name="shutdown", description="Gracefully stop the entire bot (bot owner only).")
+    @commands.guild_only()
+    @commands.is_owner()
     @commands.has_permissions(administrator=True)
-    async def shutdown(self, ctx: commands.Context):
-        await ctx.send("🔴 Marking category offline and stopping bot...", ephemeral=True)
+    @app_commands.default_permissions(administrator=True)
+    async def shutdown(self, ctx: commands.Context) -> None:
+        await ctx.send("🔴 Marking status categories offline and stopping the bot...", ephemeral=True)
         await self._graceful_shutdown()
-        sys.exit(0)
 
     # ------------------------------------------------------------------
     # Error Handlers
@@ -180,14 +223,6 @@ class StatusManager(commands.Cog):
             await ctx.send(embed=embed, ephemeral=True, delete_after=5)
             return
 
-        if isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
-            embed = discord.Embed(
-                description="🔒 **Access Denied:** You do not have permission to execute this command.",
-                color=discord.Color.red()
-            )
-            await ctx.send(embed=embed, ephemeral=True, delete_after=6)
-            return
-
         if isinstance(error, commands.BotMissingPermissions):
             perms = ", ".join(f"`{p}`" for p in error.missing_permissions)
             embed = discord.Embed(
@@ -195,6 +230,14 @@ class StatusManager(commands.Cog):
                 color=discord.Color.red()
             )
             await ctx.send(embed=embed, ephemeral=True)
+            return
+
+        if isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
+            embed = discord.Embed(
+                description="🔒 **Access Denied:** You do not have permission to execute this command.",
+                color=discord.Color.red()
+            )
+            await ctx.send(embed=embed, ephemeral=True, delete_after=6)
             return
 
         if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
@@ -209,6 +252,10 @@ class StatusManager(commands.Cog):
         if isinstance(error, commands.CommandNotFound):
             return
 
+        if isinstance(error, commands.CommandError) and not isinstance(error, commands.CommandInvokeError):
+            await ctx.send(f"❌ {str(error)[:1000]}", ephemeral=True)
+            return
+
         original = getattr(error, "original", error)
         tb_str = "".join(traceback.format_exception(type(original), original, original.__traceback__))
 
@@ -218,8 +265,8 @@ class StatusManager(commands.Cog):
         )
         try:
             await ctx.send(embed=user_err, ephemeral=True)
-        except Exception:
-            pass
+        except discord.DiscordException:
+            log.debug("Could not send a command-error response to the invoking channel.")
 
         await self._dispatch_error_embed(
             guild=ctx.guild,
@@ -230,10 +277,21 @@ class StatusManager(commands.Cog):
             channel_source=ctx.channel
         )
 
-    @commands.Cog.listener()
-    async def on_error(self, event_method: str, *args, **kwargs):
+    async def cog_load(self) -> None:
+        # discord.py calls Client.on_error directly and never dispatches it to Cog listeners, so a
+        # @Cog.listener() on_error is dead code. Install the handler on the bot instead (restored on unload).
+        self._previous_on_error = self.bot.on_error
+        self.bot.on_error = self.handle_event_error
+
+    async def cog_unload(self) -> None:
+        previous = getattr(self, "_previous_on_error", None)
+        if previous is not None:
+            self.bot.on_error = previous
+
+    async def handle_event_error(self, event_method: str, *args, **kwargs):
         exc_type, exc_value, exc_tb = sys.exc_info()
         tb_str = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log.error("Unhandled event error in %s:\n%s", event_method, tb_str)
 
         target_guild = None
         for arg in args:
@@ -244,16 +302,16 @@ class StatusManager(commands.Cog):
                 target_guild = arg.guild
                 break
 
-        guilds = [target_guild] if target_guild else self.bot.guilds
-        for guild in guilds:
-            await self._dispatch_error_embed(
-                guild=guild,
-                title=f"Event Error: {event_method}",
-                traceback_str=tb_str,
-                command=None,
-                user=None,
-                channel_source=None
-            )
+        if target_guild is None:
+            return
+        await self._dispatch_error_embed(
+            guild=target_guild,
+            title=f"Event Error: {event_method}",
+            traceback_str=tb_str,
+            command=None,
+            user=None,
+            channel_source=None,
+        )
 
     async def _dispatch_error_embed(
         self,
@@ -266,6 +324,9 @@ class StatusManager(commands.Cog):
     ):
         if guild is None:
             return
+
+        # Posted to every affected server's staff, so the owner's folder layout must not leak.
+        traceback_str = scrub_paths(traceback_str)
 
         error_channel = self._error_channels.get(guild.id)
         if error_channel is None:
@@ -300,10 +361,10 @@ class StatusManager(commands.Cog):
 
         embed.set_footer(text="PermBot Global Error Handler")
         try:
-            await error_channel.send(embed=embed)
-        except Exception:
-            pass
+            await error_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.DiscordException:
+            log.debug(f"Could not send to the error channel for guild {guild.id}.")
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(StatusManager(bot))

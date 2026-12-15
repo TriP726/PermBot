@@ -1,214 +1,186 @@
-import discord
-from discord.ext import commands, tasks
-import os
+"""Owner-only global runtime-data backups."""
+
+import asyncio
+import logging
+import re
 import zipfile
 from datetime import datetime, timezone
-import asyncio
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
 from utils.helpers import delete_after_delay
 
+logger = logging.getLogger("PermBot.Backups")
+BACKUP_NAME = re.compile(
+    r"backup_(?:manual|daily)_(?:\d{8}T\d{6}_\d{6}Z|\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.zip"
+)
+
+
 class Backups(commands.Cog):
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.backup_dir = "backups"
-        self.data_dir = "data"
-        os.makedirs(self.backup_dir, exist_ok=True)
-        os.makedirs(self.data_dir, exist_ok=True)
+        self.root = Path(__file__).resolve().parent.parent
+        self.backup_dir = self.root / "backups"
+        self.data_dir = self.root / "data"
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.backup_lock = asyncio.Lock()
         self.auto_backup_loop.start()
 
-    def cog_unload(self):
+    def cog_unload(self) -> None:
         self.auto_backup_loop.cancel()
 
-    def _create_zip(self, tag: str = "manual") -> tuple[str, str, int, int]:
-        """Compress the entire data/ folder into a timestamped zip archive."""
-        now_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        filename = f"backup_{tag}_{now_str}.zip"
-        filepath = os.path.join(self.backup_dir, filename)
-
+    def _create_zip(self, tag: str) -> tuple[Path, int, int]:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        destination = self.backup_dir / f"backup_{tag}_{stamp}.zip"
+        data_root = self.data_dir.resolve()
         file_count = 0
-        with zipfile.ZipFile(filepath, "w", zipfile.ZIP_DEFLATED) as zipf:
-            for root, _, files in os.walk(self.data_dir):
-                for file in files:
-                    if not file.lower().endswith(".json"):
-                        continue
-                    full_path = os.path.join(root, file)
-                    arcname = os.path.relpath(full_path, start=self.data_dir)
-                    zipf.write(full_path, arcname)
-                    file_count += 1
-
-        size_bytes = os.path.getsize(filepath)
-        return filepath, filename, file_count, size_bytes
-
-    def _prune_old_backups(self, max_keep: int = 30):
-        """Keep only the latest N backup archives."""
-        if not os.path.exists(self.backup_dir):
-            return
-        files = [
-            os.path.join(self.backup_dir, f)
-            for f in os.listdir(self.backup_dir)
-            if f.endswith(".zip")
-        ]
-        files.sort(key=os.path.getmtime)
-        while len(files) > max_keep:
-            oldest = files.pop(0)
-            try:
-                os.remove(oldest)
-            except Exception:
-                pass
-
-    # ==========================================
-    # AUTOMATED 24-HOUR BACKGROUND TASK
-    # ==========================================
-    @tasks.loop(hours=24.0)
-    async def auto_backup_loop(self):
-        """Automated daily backup task."""
         try:
-            filepath, filename, count, size = self._create_zip(tag="daily")
-            self._prune_old_backups(max_keep=30)
-            print(f"[Backups] Automated daily backup created: {filename} ({count} files, {size} bytes)")
-        except Exception as e:
-            print(f"[Backups Error] Auto-backup failed: {e}")
+            with zipfile.ZipFile(destination, "x", zipfile.ZIP_DEFLATED) as archive:
+                for path in sorted(self.data_dir.rglob("*.json")):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    resolved = path.resolve()
+                    try:
+                        relative = resolved.relative_to(data_root)
+                    except ValueError:
+                        logger.warning("Skipped backup path outside data directory: %s", path)
+                        continue
+                    archive.write(resolved, relative.as_posix())
+                    file_count += 1
+            return destination, file_count, destination.stat().st_size
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+
+    def _prune_old_backups(self, max_keep: int = 30) -> None:
+        files = sorted(
+            (path for path in self.backup_dir.iterdir() if path.is_file() and not path.is_symlink() and BACKUP_NAME.fullmatch(path.name)),
+            key=lambda path: path.stat().st_mtime,
+        )
+        for path in files[:-max_keep]:
+            try:
+                path.unlink()
+            except OSError:
+                logger.exception("Could not prune backup %s", path)
+
+    async def _make_backup(self, tag: str) -> tuple[Path, int, int]:
+        async with self.backup_lock:
+            result = await asyncio.to_thread(self._create_zip, tag)
+            await asyncio.to_thread(self._prune_old_backups, 30)
+            return result
+
+    @tasks.loop(hours=24)
+    async def auto_backup_loop(self) -> None:
+        try:
+            path, count, size = await self._make_backup("daily")
+            logger.info("Created daily global backup %s (%s JSON files, %s bytes)", path.name, count, size)
+        except (OSError, zipfile.BadZipFile):
+            logger.exception("Automated backup failed")
 
     @auto_backup_loop.before_loop
-    async def before_auto_backup(self):
+    async def before_auto_backup(self) -> None:
         await self.bot.wait_until_ready()
 
-    # ==========================================
-    # ADMIN BACKUP COMMANDS
-    # ==========================================
-    @commands.group(name="backup", invoke_without_command=True)
-    @commands.guild_only()
-    async def backup_group(self, ctx):
-        """Create an immediate database backup and send the .zip to admin's DMs."""
-        try:
-            await ctx.message.delete()
-        except Exception:
-            pass
-
-        if not ctx.author.guild_permissions.administrator:
-            msg = await ctx.send("❌ Only Administrators can create backups.")
-            return asyncio.create_task(delete_after_delay(msg, 10))
-
-        # Perform manual backup
-        try:
-            filepath, filename, file_count, size_bytes = self._create_zip(tag="manual")
-            size_kb = round(size_bytes / 1024, 2)
-
-            embed = discord.Embed(
-                title="💾 Server Data Backup Snapshot",
-                description=(
-                    "Here is the latest complete snapshot of your bot's database (`data/` folder).\n"
-                    "Keep this file safe as an off-site recovery backup."
-                ),
-                color=0x2ECC71,
-                timestamp=datetime.now(timezone.utc)
-            )
-            embed.add_field(name="📦 Archive Name", value=f"`{filename}`", inline=False)
-            embed.add_field(name="📄 Files Saved", value=f"`{file_count}` files", inline=True)
-            embed.add_field(name="⚖️ Size", value=f"`{size_kb} KB`", inline=True)
-            embed.add_field(name="Server", value=ctx.guild.name, inline=True)
-            embed.set_footer(text="Automated daily backups run every 24 hours.")
-
-            with open(filepath, "rb") as f:
-                backup_file = discord.File(f, filename=filename)
-                await ctx.author.send(embed=embed, file=backup_file)
-
-            confirm = await ctx.send(f"📬 {ctx.author.mention}, a fresh database backup has been created and sent to your DMs!")
-            asyncio.create_task(delete_after_delay(confirm, 8))
-
-        except discord.Forbidden:
-            err = await ctx.send(f"❌ {ctx.author.mention}, I could not send you a DM. Please enable direct messages in your Privacy settings.")
-            asyncio.create_task(delete_after_delay(err, 10))
-        except Exception as e:
-            err = await ctx.send(f"❌ Backup failed: `{e}`")
-            asyncio.create_task(delete_after_delay(err, 10))
-
-    @backup_group.command(name="list", aliases=["all"])
-    @commands.guild_only()
-    async def list_backups(self, ctx):
-        """List all available backup archives stored on disk."""
-        try:
-            await ctx.message.delete()
-        except Exception:
-            pass
-
-        if not ctx.author.guild_permissions.administrator:
-            msg = await ctx.send("❌ Only Administrators can view backups.")
-            return asyncio.create_task(delete_after_delay(msg, 10))
-
-        if not os.path.exists(self.backup_dir):
-            return await ctx.author.send("📂 No backups exist yet.")
-
-        files = [f for f in os.listdir(self.backup_dir) if f.endswith(".zip")]
-        files.sort(reverse=True)
-
-        if not files:
-            msg = await ctx.author.send("📂 No backup archives found on disk.")
-            return
-
-        embed = discord.Embed(
-            title="💾 Saved Database Backup Archives",
-            description=f"Total backups stored: `{len(files)}` (Last 30 kept)",
-            color=0x3498DB,
-            timestamp=datetime.now(timezone.utc)
+    async def _send_catalog(self, ctx: commands.Context) -> None:
+        files = sorted(
+            (path for path in self.backup_dir.iterdir() if path.is_file() and not path.is_symlink() and BACKUP_NAME.fullmatch(path.name)),
+            reverse=True,
         )
+        if not files:
+            await ctx.author.send("📂 No backup archives exist yet.")
+            return
+        embed = discord.Embed(
+            title="💾 Global Runtime-Data Backups",
+            description=f"Stored archives: `{len(files)}`. These contain data for every configured guild and are bot-owner-only.",
+            color=discord.Color.blurple(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        for path in files[:15]:
+            modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            embed.add_field(name=f"📦 {path.name}", value=f"`{path.stat().st_size / 1024:.2f} KB` • `{modified}`", inline=False)
+        await ctx.author.send(embed=embed)
 
-        for f in files[:15]:
-            path = os.path.join(self.backup_dir, f)
-            size_kb = round(os.path.getsize(path) / 1024, 2)
-            mod_time = datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            embed.add_field(
-                name=f"📦 {f}",
-                value=f"• **Size:** `{size_kb} KB`\n• **Created:** `{mod_time}`",
-                inline=False
+    @commands.hybrid_group(name="backup", invoke_without_command=True, fallback="create", description="Create a global runtime-data backup (bot owner only).")
+    @commands.guild_only()
+    @commands.is_owner()
+    @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
+    async def backup_group(self, ctx: commands.Context) -> None:
+        await ctx.defer(ephemeral=ctx.interaction is not None)
+        try:
+            path, file_count, size_bytes = await self._make_backup("manual")
+            embed = discord.Embed(
+                title="💾 Global Runtime-Data Backup",
+                description="This encrypted-transport DM attachment contains the bot's complete `data/` JSON state across all guilds. Store it securely.",
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc),
             )
-
-        if len(files) > 15:
-            embed.set_footer(text=f"...and {len(files) - 15} older archives")
-
-        try:
-            await ctx.author.send(embed=embed)
-            confirm = await ctx.send(f"📬 {ctx.author.mention}, sent the backup catalog to your DMs!")
-            asyncio.create_task(delete_after_delay(confirm, 6))
+            embed.add_field(name="Archive", value=f"`{path.name}`", inline=False)
+            embed.add_field(name="JSON Files", value=str(file_count))
+            embed.add_field(name="Size", value=f"{size_bytes / 1024:.2f} KB")
+            await ctx.author.send(embed=embed, file=discord.File(path, filename=path.name))
         except discord.Forbidden:
-            msg = await ctx.send(f"❌ {ctx.author.mention}, unable to send DMs. Please check privacy settings.")
-            asyncio.create_task(delete_after_delay(msg, 10))
+            await ctx.send("❌ Enable direct messages so I can deliver the backup.", ephemeral=True)
+            return
+        except (OSError, zipfile.BadZipFile):
+            logger.exception("Manual backup failed")
+            await ctx.send("❌ The backup could not be created safely.", ephemeral=True)
+            return
+        confirmation = await ctx.send("📬 The global backup was sent to your DMs.", ephemeral=ctx.interaction is not None)
+        if ctx.interaction is None:
+            asyncio.create_task(delete_after_delay(confirmation, 8))
 
-    @backup_group.command(name="download", aliases=["get"])
-    @commands.guild_only()
-    async def download_backup(self, ctx, filename: str):
-        """Download a specific backup archive by filename."""
+    @backup_group.command(name="list", aliases=["all"], description="List global backup archives (bot owner only).")
+    @commands.is_owner()
+    @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
+    async def list_backups(self, ctx: commands.Context) -> None:
         try:
-            await ctx.message.delete()
-        except Exception:
-            pass
+            await self._send_catalog(ctx)
+        except discord.Forbidden:
+            await ctx.send("❌ Enable direct messages so I can send the catalog.", ephemeral=True)
+            return
+        await ctx.send("📬 Sent the backup catalog to your DMs.", ephemeral=ctx.interaction is not None)
 
-        if not ctx.author.guild_permissions.administrator:
-            msg = await ctx.send("❌ Only Administrators can download backups.")
-            return asyncio.create_task(delete_after_delay(msg, 10))
-
-        if not filename.endswith(".zip"):
-            filename += ".zip"
-
-        filepath = os.path.join(self.backup_dir, filename)
-        if not os.path.exists(filepath):
-            msg = await ctx.send(f"❌ Backup file `{filename}` not found on disk. Run `!backup list` to see available files.")
-            return asyncio.create_task(delete_after_delay(msg, 10))
-
+    @backup_group.command(name="download", aliases=["get"], description="Download one named global backup (bot owner only).")
+    @commands.is_owner()
+    @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
+    async def download_backup(self, ctx: commands.Context, filename: str) -> None:
+        candidate_name = filename if filename.endswith(".zip") else f"{filename}.zip"
+        if not BACKUP_NAME.fullmatch(candidate_name):
+            raise commands.BadArgument("Choose an exact filename shown by `backup list`.")
+        path = (self.backup_dir / candidate_name).resolve()
         try:
-            with open(filepath, "rb") as f:
-                await ctx.author.send(content=f"📦 Here is your requested backup: `{filename}`", file=discord.File(f, filename=filename))
-            confirm = await ctx.send(f"📬 Sent `{filename}` to your DMs!")
-            asyncio.create_task(delete_after_delay(confirm, 6))
-        except Exception as e:
-            msg = await ctx.send(f"❌ Failed to send backup: `{e}`")
-            asyncio.create_task(delete_after_delay(msg, 10))
+            path.relative_to(self.backup_dir.resolve())
+        except ValueError as exc:
+            raise commands.BadArgument("Invalid backup filename.") from exc
+        if not path.is_file() or path.is_symlink():
+            raise commands.BadArgument("That backup was not found.")
+        try:
+            await ctx.author.send(content=f"📦 Requested global backup: `{path.name}`", file=discord.File(path, filename=path.name))
+        except discord.Forbidden:
+            await ctx.send("❌ Enable direct messages so I can deliver the backup.", ephemeral=True)
+            return
+        await ctx.send("📬 Sent the requested backup to your DMs.", ephemeral=ctx.interaction is not None)
 
-    @commands.command(name="backups")
+    @commands.hybrid_command(name="backups", description="List global runtime-data backups (bot owner only).")
     @commands.guild_only()
-    async def backups_alias(self, ctx):
-        """Shorthand alias for !backup list."""
-        await self.list_backups(ctx)
+    @commands.is_owner()
+    @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
+    async def backups_alias(self, ctx: commands.Context) -> None:
+        try:
+            await self._send_catalog(ctx)
+        except discord.Forbidden:
+            await ctx.send("❌ Enable direct messages so I can send the catalog.", ephemeral=True)
+            return
+        await ctx.send("📬 Sent the backup catalog to your DMs.", ephemeral=ctx.interaction is not None)
 
 
-async def setup(bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Backups(bot))

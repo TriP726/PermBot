@@ -1,11 +1,15 @@
+import logging
 import os
 import sys
 import time
 import platform
 import discord
+from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone
 from utils.helpers import format_duration
+
+LOGGER = logging.getLogger(__name__)
 
 # Try importing psutil for CPU/RAM metrics
 try:
@@ -76,7 +80,7 @@ class Diagnostics(commands.Cog):
                 cpu_str = f"`{cpu_percent:.1f}%` (Bot process)"
                 return cpu_str, ram_str
             except Exception:
-                pass
+                LOGGER.debug("Could not read psutil hardware metrics.", exc_info=True)
 
         # Windows Native Fallback
         if sys.platform == "win32":
@@ -99,26 +103,31 @@ class Diagnostics(commands.Cog):
                 cpu_str = "`N/A` *(Run `pip install psutil` for CPU)*"
                 return cpu_str, ram_str
             except Exception:
-                pass
+                LOGGER.debug("Could not read native Windows hardware metrics.", exc_info=True)
 
         return "`N/A` *(Run `pip install psutil`)*", "`N/A` *(Run `pip install psutil`)*"
 
     # ------------------------------------------------------------------
     # Error Pipeline Verification Command
     # ------------------------------------------------------------------
-    @commands.command(name="testerror")
+    @commands.hybrid_command(name="testerror")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
     async def test_error(self, ctx: commands.Context, *, custom_message: str = "Administrator triggered test error."):
         """
         [Admin] Manually throws an unhandled exception to verify the #error-logs dispatcher.
         """
         await ctx.send("⚡ **Throwing test exception...** Check `#error-logs` for the generated embed.")
-        raise RuntimeError(f"Verified Test Exception: {custom_message}")
+        raise RuntimeError(f"Verified Test Exception: {custom_message.replace(chr(10), ' ')[:300]}")
 
     # ------------------------------------------------------------------
     # System Diagnostics & Stats Command
     # ------------------------------------------------------------------
-    @commands.command(name="stats", aliases=["system", "diagnostics", "botinfo"])
+    @commands.hybrid_command(name="stats", aliases=["system", "diagnostics", "botinfo"])
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
+    @app_commands.default_permissions(administrator=True)
     async def system_stats(self, ctx: commands.Context):
         """Displays real-time hardware telemetry, bot uptime, and voice stream metrics."""
         uptime_seconds = int(time.time() - self.start_time)
@@ -190,5 +199,5 @@ class Diagnostics(commands.Cog):
         await ctx.send(embed=embed)
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Diagnostics(bot))

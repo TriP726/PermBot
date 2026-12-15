@@ -1,337 +1,330 @@
+"""Persistent personal playlists and favorites with hybrid commands."""
+
+import asyncio
+import os
+from typing import Any
+
 import discord
 from discord.ext import commands
-import json
-import os
-import asyncio
-from utils.helpers import delete_after_delay
+
+from cogs.player_state import MAX_QUEUE_SIZE, get_guild_player, player_can_start
+from utils.helpers import delete_after_delay, format_duration, load_json, safe_int, aupdate_json
 
 DATA_FILE = os.path.join("data", "playlists.json")
+DEFAULT_DATA = {"users": {}, "favorites": {}}
+MAX_SAVED_TRACKS = 100
 
-def load_data():
-    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-    if not os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump({"users": {}, "favorites": {}}, f, indent=4)
+
+def load_data() -> dict[str, Any]:
+    data = load_json(DATA_FILE, DEFAULT_DATA)
+    if not isinstance(data, dict):
         return {"users": {}, "favorites": {}}
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"users": {}, "favorites": {}}
+    if not isinstance(data.get("users"), dict):
+        data["users"] = {}
+    if not isinstance(data.get("favorites"), dict):
+        data["favorites"] = {}
+    return data
 
-def save_data(data):
-    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4)
 
-def format_duration(seconds: int) -> str:
-    if not seconds:
-        return "00:00"
-    m, s = divmod(int(seconds), 60)
-    h, m = divmod(m, 60)
-    if h > 0:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+def mutable_user_playlists(data: dict[str, Any], user_id: str) -> dict[str, list[dict[str, Any]]]:
+    users = data.setdefault("users", {})
+    if not isinstance(users, dict):
+        data["users"] = users = {}
+    playlists = users.setdefault(user_id, {})
+    if not isinstance(playlists, dict):
+        users[user_id] = playlists = {}
+    return playlists
+
+
+def mutable_user_favorites(data: dict[str, Any], user_id: str) -> list[dict[str, Any]]:
+    all_favorites = data.setdefault("favorites", {})
+    if not isinstance(all_favorites, dict):
+        data["favorites"] = all_favorites = {}
+    favorites = all_favorites.setdefault(user_id, [])
+    if not isinstance(favorites, list):
+        all_favorites[user_id] = favorites = []
+    return favorites
+
+
+def clean_playlist_name(name: str) -> str:
+    result = " ".join(name.casefold().split())[:50]
+    if not result:
+        raise commands.BadArgument("Playlist name cannot be empty.")
+    return result
+
+
+def track_record(track: Any) -> dict[str, Any]:
+    return {
+        "title": str(getattr(track, "title", "Unknown"))[:200],
+        "url": str(getattr(track, "webpage_url", "") or getattr(track, "url", ""))[:2000],
+        "duration": max(0, int(getattr(track, "duration", 0) or 0)),
+        "artist": str(getattr(track, "artist", "Unknown"))[:200],
+        "is_local": bool(getattr(track, "is_local", False)),
+    }
+
 
 class Playlists(commands.Cog):
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.data = load_data()
 
-    def _get_user_playlists(self, user_id: int) -> dict:
-        uid = str(user_id)
-        if "users" not in self.data:
-            self.data["users"] = {}
-        if uid not in self.data["users"]:
-            self.data["users"][uid] = {}
-        return self.data["users"][uid]
+    def user_playlists(self, user_id: int) -> dict[str, list[dict[str, Any]]]:
+        playlists = load_data()["users"].get(str(user_id), {})
+        return playlists if isinstance(playlists, dict) else {}
 
-    def _get_user_favorites(self, user_id: int) -> list:
-        uid = str(user_id)
-        if "favorites" not in self.data:
-            self.data["favorites"] = {}
-        if uid not in self.data["favorites"]:
-            self.data["favorites"][uid] = []
-        return self.data["favorites"][uid]
+    def user_favorites(self, user_id: int) -> list[dict[str, Any]]:
+        favorites = load_data()["favorites"].get(str(user_id), [])
+        return [record for record in favorites[:MAX_SAVED_TRACKS] if isinstance(record, dict)] if isinstance(favorites, list) else []
 
-    @commands.command(name="favorite", aliases=["fav", "star"])
+    async def queue_saved_tracks(self, ctx: commands.Context, records: list[dict[str, Any]]) -> int:
+        music = self.bot.get_cog("Music")
+        if not music:
+            raise commands.CommandError("The music service is unavailable.")
+        voice = await music.ensure_voice(ctx.guild, ctx.author)
+        resolved = []
+        for record in records[:MAX_SAVED_TRACKS]:
+            if not isinstance(record, dict):
+                continue
+            query = str(record.get("title", "")) if record.get("is_local") else str(record.get("url") or record.get("title", ""))
+            if not query:
+                continue
+            try:
+                resolved.append(await music.resolve_track(query, ctx.author))
+            except commands.CommandError:
+                # Expired/unsupported historic URLs can still be recovered by title.
+                title = str(record.get("title", ""))
+                if title and title != query:
+                    try:
+                        resolved.append(await music.resolve_track(title, ctx.author))
+                    except commands.CommandError:
+                        pass
+        if not resolved:
+            raise commands.CommandError("No saved tracks could be resolved.")
+        player = get_guild_player(self.bot, ctx.guild.id)
+        if isinstance(ctx.channel, discord.TextChannel):
+            player.text_channel = ctx.channel
+        async with player._lock:
+            capacity = max(0, MAX_QUEUE_SIZE - len(player.queue))
+            resolved = resolved[:capacity]
+            if not resolved:
+                raise commands.CommandError("The active queue is full.")
+            player.queue.extend(resolved)
+            should_start = player_can_start(player, voice)
+        if should_start:
+            await music.play_next(ctx.guild)
+        else:
+            await music.update_dashboard(ctx.guild)
+        return len(resolved)
+
+    @commands.hybrid_command(name="favorite", aliases=["fav", "star"], description="Save the currently playing track to your favorites.")
     @commands.guild_only()
-    async def favorite_current_song(self, ctx):
-        music_cog = self.bot.get_cog("Music")
-        player = None
-        if music_cog:
-            if hasattr(music_cog, "get_player"):
-                player = music_cog.get_player(ctx.guild.id)
-            elif hasattr(music_cog, "players"):
-                player = music_cog.players.get(ctx.guild.id)
+    async def favorite_current_song(self, ctx: commands.Context) -> None:
+        player = get_guild_player(self.bot, ctx.guild.id)
+        if not player.current:
+            await ctx.send("❌ Nothing is currently playing.", ephemeral=ctx.interaction is not None)
+            return
+        record = track_record(player.current)
+        user_id = str(ctx.author.id)
 
-        if not player or not getattr(player, "current_track", None):
-            msg = await ctx.send("❌ Nothing is currently playing to add to favorites.")
-            return asyncio.create_task(delete_after_delay(msg, 10))
+        def add_favorite(data: dict) -> tuple[bool, int]:
+            favorites = mutable_user_favorites(data, user_id)
+            duplicate = any(
+                isinstance(item, dict)
+                and (
+                    (str(item.get("url", "")) == record["url"] and bool(record["url"]))
+                    or str(item.get("title", "")).casefold() == record["title"].casefold()
+                )
+                for item in favorites
+            )
+            if duplicate:
+                return False, len(favorites)
+            if len(favorites) >= MAX_SAVED_TRACKS:
+                return False, len(favorites)
+            favorites.append(record)
+            return True, len(favorites)
 
-        track = player.current_track
-        favs = self._get_user_favorites(ctx.author.id)
+        added, count = await aupdate_json(DATA_FILE, add_favorite, DEFAULT_DATA)
+        title = discord.utils.escape_markdown(record["title"])
+        message = f"⭐ Added **{title}** to Favorites (`{count}` total)." if added else f"⭐ **{title}** is already saved, or Favorites reached {MAX_SAVED_TRACKS} tracks."
+        response = await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+        if ctx.interaction is None:
+            asyncio.create_task(delete_after_delay(response, 10))
 
-        if any(f.get("url") == track.url or f.get("title") == track.title for f in favs):
-            msg = await ctx.send(f"⭐ **{track.title}** is already in your Favorites!")
-            return asyncio.create_task(delete_after_delay(msg, 10))
-
-        fav_item = {
-            "title": track.title,
-            "url": getattr(track, "url", track.title),
-            "duration": getattr(track, "duration", 0),
-            "artist": getattr(track, "artist", "Unknown"),
-            "is_local": getattr(track, "is_local", False)
-        }
-        favs.append(fav_item)
-        save_data(self.data)
-
-        msg = await ctx.send(f"⭐ Added **{track.title}** to your **Favorites** (`{len(favs)} total`)!")
-        asyncio.create_task(delete_after_delay(msg, 10))
-
-    @commands.command(name="favorites", aliases=["favs", "stars"])
-    async def list_favorites(self, ctx):
-        favs = self._get_user_favorites(ctx.author.id)
-        if not favs:
-            return await ctx.send("⭐ You haven't added any songs to your Favorites yet! Use `!fav` while listening to save songs.")
-
+    @commands.hybrid_command(name="favorites", aliases=["favs", "stars"], description="List your favorite tracks.")
+    async def list_favorites(self, ctx: commands.Context) -> None:
+        favorites = self.user_favorites(ctx.author.id)
+        if not favorites:
+            await ctx.send("⭐ You have not saved any favorites yet.")
+            return
         embed = discord.Embed(
             title=f"⭐ {ctx.author.display_name}'s Favorite Tracks",
-            description=f"Total saved songs: `{len(favs)}`\nType `!playfavs` to queue your favorites!",
-            color=0xF1C40F
+            description=f"{len(favorites)} saved track(s) • Use `!playfavs` or `/playfavs`.",
+            color=discord.Color.gold(),
         )
+        for index, record in enumerate(favorites[:15], 1):
+            title = discord.utils.escape_markdown(str(record.get("title", "Unknown"))[:100])
+            artist = discord.utils.escape_markdown(str(record.get("artist", "Unknown"))[:100])
+            embed.add_field(name=f"`{index}.` {title}", value=f"`{format_duration(safe_int(record.get('duration', 0)))}` • {artist}", inline=False)
+        if len(favorites) > 15:
+            embed.set_footer(text=f"…and {len(favorites) - 15} more")
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-        for i, f in enumerate(favs[:15], 1):
-            dur = format_duration(f.get("duration", 0))
-            embed.add_field(name=f"`{i}.` {f['title']}", value=f"⏱️ `{dur}` • {f.get('artist', 'Unknown Artist')}", inline=False)
-
-        if len(favs) > 15:
-            embed.set_footer(text=f"...and {len(favs) - 15} more tracks")
-
-        await ctx.send(embed=embed)
-
-    @commands.command(name="playfavs", aliases=["playfav", "favplay"])
+    @commands.hybrid_command(name="playfavs", aliases=["playfav", "favplay"], description="Queue your favorite tracks.")
     @commands.guild_only()
-    async def play_favorites(self, ctx):
-        favs = self._get_user_favorites(ctx.author.id)
-        if not favs:
-            return await ctx.send("❌ Your Favorites list is empty! Use `!fav` to add tracks.")
+    async def play_favorites(self, ctx: commands.Context) -> None:
+        favorites = self.user_favorites(ctx.author.id)
+        if not favorites:
+            await ctx.send("❌ Your Favorites list is empty.", ephemeral=True)
+            return
+        await ctx.defer()
+        count = await self.queue_saved_tracks(ctx, favorites)
+        await ctx.send(f"⭐ Queued **{count}** favorite track(s).")
 
-        play_cmd = self.bot.get_command("play")
-        if not play_cmd:
-            return await ctx.send("❌ Music player is not available.")
-
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            return await ctx.send("❌ You must be connected to a voice channel to play favorites.")
-
-        status_msg = await ctx.send(f"⏳ Queuing `{len(favs)}` songs from your Favorites...")
-
-        count = 0
-        for f in favs:
-            q = f.get("url") or f.get("title")
-            if q:
-                try:
-                    await ctx.invoke(play_cmd, query=q)
-                    count += 1
-                    await asyncio.sleep(0.2)
-                except Exception:
-                    continue
-
-        await status_msg.edit(content=f"⭐ Successfully queued `{count}` songs from your **Favorites**!")
-        asyncio.create_task(delete_after_delay(status_msg, 10))
-
-    @commands.group(name="playlist", aliases=["pl"], invoke_without_command=True)
-    async def playlist_group(self, ctx):
-        embed = discord.Embed(
-            title="📂 Custom Playlists & Favorites Guide",
-            description=(
-                "• `!playlist create <name>` - Create a new playlist\n"
-                "• `!playlist delete <name>` - Delete a playlist\n"
-                "• `!playlist add <name> [song/url]` - Add track (or current song)\n"
-                "• `!playlist remove <name> <#>` - Remove track # from playlist\n"
-                "• `!playlist list` (`!playlists`) - View your saved playlists\n"
-                "• `!playlist view <name>` - Show songs in playlist\n"
-                "• `!playlist play <name>` - Queue an entire playlist\n\n"
-                "⭐ **One-Click Favorites:**\n"
-                "• `!fav` / `!favorite` - Save currently playing track\n"
-                "• `!favs` / `!favorites` - View favorite songs\n"
-                "• `!playfavs` - Play your favorites list"
-            ),
-            color=0x3498DB
+    @commands.hybrid_group(name="playlist", aliases=["pl"], invoke_without_command=True, fallback="help", description="Create and play personal playlists.")
+    async def playlist_group(self, ctx: commands.Context) -> None:
+        embed = discord.Embed(title="📂 Personal Playlists", color=discord.Color.blurple())
+        embed.description = (
+            "`playlist create <name>` • `delete <name>` • `add <name> [query]`\n"
+            "`remove <name> <number>` • `list` • `view <name>` • `play <name>`\n"
+            "Every subcommand supports both `!playlist …` and `/playlist …`."
         )
         await ctx.send(embed=embed)
 
-    @playlist_group.command(name="create", aliases=["new"])
-    async def create_playlist(self, ctx, name: str):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
+    @playlist_group.command(name="create", aliases=["new"], description="Create a personal playlist.")
+    async def create_playlist(self, ctx: commands.Context, name: str) -> None:
+        clean_name = clean_playlist_name(name)
+        user_id = str(ctx.author.id)
 
-        if name_clean in user_pls:
-            return await ctx.send(f"❌ You already have a playlist named `{name_clean}`.")
+        def create(data: dict) -> bool:
+            playlists = mutable_user_playlists(data, user_id)
+            if clean_name in playlists:
+                return False
+            playlists[clean_name] = []
+            return True
 
-        user_pls[name_clean] = []
-        save_data(self.data)
-        await ctx.send(f"✅ Playlist **{name_clean}** created! Add songs with `!playlist add {name_clean} <song>`.")
+        created = await aupdate_json(DATA_FILE, create, DEFAULT_DATA)
+        await ctx.send(f"✅ Playlist **{discord.utils.escape_markdown(clean_name)}** {'created' if created else 'already exists'}.", allowed_mentions=discord.AllowedMentions.none())
 
-    @playlist_group.command(name="delete", aliases=["del", "removepl"])
-    async def delete_playlist(self, ctx, name: str):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
+    @playlist_group.command(name="delete", aliases=["del", "removepl"], description="Delete one of your playlists.")
+    async def delete_playlist(self, ctx: commands.Context, name: str) -> None:
+        clean_name = clean_playlist_name(name)
+        user_id = str(ctx.author.id)
 
-        if name_clean not in user_pls:
-            return await ctx.send(f"❌ Playlist `{name_clean}` not found.")
+        def delete(data: dict) -> bool:
+            playlists = mutable_user_playlists(data, user_id)
+            return playlists.pop(clean_name, None) is not None
 
-        del user_pls[name_clean]
-        save_data(self.data)
-        await ctx.send(f"🗑️ Deleted playlist **{name_clean}**.")
+        deleted = await aupdate_json(DATA_FILE, delete, DEFAULT_DATA)
+        await ctx.send(("🗑️ Deleted" if deleted else "❌ Could not find") + f" playlist **{discord.utils.escape_markdown(clean_name)}**.")
 
-    @playlist_group.command(name="add")
+    @playlist_group.command(name="add", description="Add a query, or the active track, to a playlist.")
     @commands.guild_only()
-    async def add_to_playlist(self, ctx, name: str, *, query: str = None):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
+    async def add_to_playlist(self, ctx: commands.Context, name: str, *, query: str | None = None) -> None:
+        clean_name = clean_playlist_name(name)
+        if query:
+            record = {"title": query[:200], "url": query[:2000], "duration": 0, "artist": "Custom", "is_local": False}
+        else:
+            current = get_guild_player(self.bot, ctx.guild.id).current
+            if not current:
+                raise commands.CommandError("Nothing is playing; provide a song query.")
+            record = track_record(current)
+        user_id = str(ctx.author.id)
 
-        if name_clean not in user_pls:
-            return await ctx.send(f"❌ Playlist `{name_clean}` not found. Create it with `!playlist create {name_clean}`.")
+        def add(data: dict) -> int:
+            playlists = mutable_user_playlists(data, user_id)
+            if clean_name not in playlists:
+                return -1
+            tracks = playlists[clean_name]
+            if not isinstance(tracks, list):
+                return -3
+            if len(tracks) >= MAX_SAVED_TRACKS:
+                return -2
+            tracks.append(record)
+            return len(tracks)
 
-        music_cog = self.bot.get_cog("Music")
-        player = None
-        if music_cog:
-            if hasattr(music_cog, "get_player"):
-                player = music_cog.get_player(ctx.guild.id)
-            elif hasattr(music_cog, "players"):
-                player = music_cog.players.get(ctx.guild.id)
+        count = await aupdate_json(DATA_FILE, add, DEFAULT_DATA)
+        if count == -1:
+            raise commands.BadArgument("That playlist does not exist.")
+        if count == -2:
+            raise commands.CommandError(f"Playlists are limited to {MAX_SAVED_TRACKS} tracks.")
+        if count == -3:
+            raise commands.CommandError("That playlist has malformed stored data; restore it from a backup.")
+        await ctx.send(f"✅ Added **{discord.utils.escape_markdown(record['title'])}** to **{discord.utils.escape_markdown(clean_name)}** (`{count}` tracks).", allowed_mentions=discord.AllowedMentions.none())
 
-        title = query
-        url = query
-        duration = 0
-        artist = "Custom"
-        is_local = False
+    @playlist_group.command(name="remove", aliases=["rem"], description="Remove a track by its displayed number.")
+    async def remove_from_playlist(self, ctx: commands.Context, name: str, index: commands.Range[int, 1, 100]) -> None:
+        clean_name = clean_playlist_name(name)
+        user_id = str(ctx.author.id)
 
-        if not query:
-            if not player or not getattr(player, "current_track", None):
-                return await ctx.send("❌ No track currently playing. Specify a song: `!playlist add <name> <song>`")
-            track = player.current_track
-            title = track.title
-            url = getattr(track, "url", track.title)
-            duration = getattr(track, "duration", 0)
-            artist = getattr(track, "artist", "Unknown")
-            is_local = getattr(track, "is_local", False)
+        def remove(data: dict) -> dict[str, Any] | None:
+            tracks = mutable_user_playlists(data, user_id).get(clean_name)
+            if not isinstance(tracks, list) or index > len(tracks):
+                return None
+            return tracks.pop(index - 1)
 
-        item = {
-            "title": title,
-            "url": url,
-            "duration": duration,
-            "artist": artist,
-            "is_local": is_local
-        }
-        user_pls[name_clean].append(item)
-        save_data(self.data)
+        removed = await aupdate_json(DATA_FILE, remove, DEFAULT_DATA)
+        if not removed:
+            raise commands.BadArgument("Playlist or track number was not found.")
+        await ctx.send(f"🗑️ Removed **{discord.utils.escape_markdown(str(removed.get('title', 'Unknown')))}**.", allowed_mentions=discord.AllowedMentions.none())
 
-        await ctx.send(f"✅ Added **{title}** to playlist **{name_clean}** (`{len(user_pls[name_clean])}` songs total)!")
-
-    @playlist_group.command(name="remove", aliases=["rem"])
-    async def remove_from_playlist(self, ctx, name: str, index: int):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
-
-        if name_clean not in user_pls:
-            return await ctx.send(f"❌ Playlist `{name_clean}` not found.")
-
-        tracks = user_pls[name_clean]
-        if index < 1 or index > len(tracks):
-            return await ctx.send(f"❌ Invalid song number. Choose between 1 and {len(tracks)}.")
-
-        removed = tracks.pop(index - 1)
-        save_data(self.data)
-        await ctx.send(f"🗑️ Removed **{removed['title']}** from playlist **{name_clean}**.")
-
-    @playlist_group.command(name="list", aliases=["all"])
-    async def list_user_playlists(self, ctx):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        if not user_pls:
-            return await ctx.send("📂 You have no saved playlists. Create one with `!playlist create <name>`!")
-
-        embed = discord.Embed(
-            title=f"📂 {ctx.author.display_name}'s Playlists",
-            color=0x3498DB
-        )
-        for pl_name, tracks in user_pls.items():
-            total_dur = sum(t.get("duration", 0) for t in tracks)
+    @playlist_group.command(name="list", aliases=["all"], description="List your personal playlists.")
+    async def list_user_playlists(self, ctx: commands.Context) -> None:
+        playlists = self.user_playlists(ctx.author.id)
+        if not playlists:
+            await ctx.send("📂 You have no saved playlists.")
+            return
+        embed = discord.Embed(title=f"📂 {ctx.author.display_name}'s Playlists", color=discord.Color.blurple())
+        for name, tracks in list(playlists.items())[:25]:
+            if not isinstance(tracks, list):
+                continue
+            valid_tracks = [track for track in tracks if isinstance(track, dict)]
+            duration = sum(max(0, safe_int(track.get("duration", 0))) for track in valid_tracks)
             embed.add_field(
-                name=f"📁 {pl_name.capitalize()}",
-                value=f"• `{len(tracks)}` songs\n• Total: `{format_duration(total_dur)}`",
-                inline=True
+                name=f"📁 {discord.utils.escape_markdown(str(name))[:200]}",
+                value=f"`{len(valid_tracks)}` tracks • `{format_duration(duration)}`",
+                inline=True,
             )
-        await ctx.send(embed=embed)
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    @playlist_group.command(name="view", aliases=["show"])
-    async def view_playlist(self, ctx, name: str):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
-
-        if name_clean not in user_pls:
-            return await ctx.send(f"❌ Playlist `{name_clean}` not found.")
-
-        tracks = user_pls[name_clean]
+    @playlist_group.command(name="view", aliases=["show"], description="View tracks in one playlist.")
+    async def view_playlist(self, ctx: commands.Context, name: str) -> None:
+        clean_name = clean_playlist_name(name)
+        tracks = self.user_playlists(ctx.author.id).get(clean_name)
+        if tracks is None:
+            raise commands.BadArgument("That playlist does not exist.")
+        if not isinstance(tracks, list):
+            raise commands.CommandError("That playlist has malformed stored data; restore it from a backup.")
+        tracks = [record for record in tracks[:MAX_SAVED_TRACKS] if isinstance(record, dict)]
+        embed = discord.Embed(title=f"📁 {clean_name}", color=discord.Color.blurple())
         if not tracks:
-            return await ctx.send(f"📁 Playlist **{name_clean}** is currently empty. Add songs with `!playlist add {name_clean} <song>`!")
-
-        total_dur = sum(t.get("duration", 0) for t in tracks)
-        embed = discord.Embed(
-            title=f"📁 Playlist: {name_clean.capitalize()}",
-            description=f"Total: `{len(tracks)}` tracks • `{format_duration(total_dur)}`\nType `!playlist play {name_clean}` to play!",
-            color=0x3498DB
-        )
-
-        for i, t in enumerate(tracks[:15], 1):
-            dur = format_duration(t.get("duration", 0))
-            embed.add_field(name=f"`{i}.` {t['title']}", value=f"⏱️ `{dur}` • {t.get('artist', 'Unknown')}", inline=False)
-
+            embed.description = "This playlist is empty."
+        for index, record in enumerate(tracks[:15], 1):
+            title = discord.utils.escape_markdown(str(record.get("title", "Unknown"))[:100])
+            artist = discord.utils.escape_markdown(str(record.get("artist", "Unknown"))[:100])
+            embed.add_field(name=f"`{index}.` {title}", value=f"`{format_duration(safe_int(record.get('duration', 0)))}` • {artist}", inline=False)
         if len(tracks) > 15:
-            embed.set_footer(text=f"...and {len(tracks) - 15} more songs")
+            embed.set_footer(text=f"…and {len(tracks) - 15} more")
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-        await ctx.send(embed=embed)
-
-    @playlist_group.command(name="play")
+    @playlist_group.command(name="play", description="Queue every track in a playlist.")
     @commands.guild_only()
-    async def play_playlist(self, ctx, name: str):
-        user_pls = self._get_user_playlists(ctx.author.id)
-        name_clean = name.lower().strip()
-
-        if name_clean not in user_pls:
-            return await ctx.send(f"❌ Playlist `{name_clean}` not found.")
-
-        tracks = user_pls[name_clean]
+    async def play_playlist(self, ctx: commands.Context, name: str) -> None:
+        clean_name = clean_playlist_name(name)
+        tracks = self.user_playlists(ctx.author.id).get(clean_name)
+        if tracks is None:
+            raise commands.BadArgument("That playlist does not exist.")
+        if not isinstance(tracks, list):
+            raise commands.CommandError("That playlist has malformed stored data; restore it from a backup.")
+        tracks = [record for record in tracks[:MAX_SAVED_TRACKS] if isinstance(record, dict)]
         if not tracks:
-            return await ctx.send(f"❌ Playlist `{name_clean}` has 0 songs.")
+            raise commands.CommandError("That playlist is empty.")
+        await ctx.defer()
+        count = await self.queue_saved_tracks(ctx, tracks)
+        await ctx.send(f"🎵 Queued **{count}** track(s) from **{discord.utils.escape_markdown(clean_name)}**.")
 
-        play_cmd = self.bot.get_command("play")
-        if not play_cmd:
-            return await ctx.send("❌ Music player is not available.")
+    @commands.hybrid_command(name="playlists", description="List your personal playlists.")
+    async def playlists_alias(self, ctx: commands.Context) -> None:
+        await self.list_user_playlists.callback(self, ctx)
 
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            return await ctx.send("❌ You must be in a voice channel to play playlists.")
 
-        status_msg = await ctx.send(f"⏳ Loading `{len(tracks)}` songs from **{name_clean}**...")
-
-        count = 0
-        for t in tracks:
-            q = t.get("url") or t.get("title")
-            if q:
-                try:
-                    await ctx.invoke(play_cmd, query=q)
-                    count += 1
-                    await asyncio.sleep(0.2)
-                except Exception:
-                    continue
-
-        await status_msg.edit(content=f"🎵 Successfully queued `{count}` songs from **{name_clean}**!")
-        asyncio.create_task(delete_after_delay(status_msg, 10))
-
-    @commands.command(name="playlists")
-    async def playlists_alias(self, ctx):
-        await self.list_user_playlists(ctx)
-
-async def setup(bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Playlists(bot))

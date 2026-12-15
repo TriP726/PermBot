@@ -1,457 +1,491 @@
-import os
+"""Persistent Rust Console recruitment applications and review tickets."""
+
 import asyncio
-from typing import Optional, Dict, Any
+import os
+import re
+from collections import defaultdict
+from typing import Any
+
 import discord
-from discord.ext import commands
 from discord import app_commands
-from discord.ui import View, Button, Modal, TextInput
+from discord.ext import commands
+from discord.ui import Button, Modal, TextInput, View
 
-from utils.helpers import load_json, save_json
+from utils.helpers import load_json, safe_int, update_json, aupdate_json
 
-APPLICATIONS_FILE = "data/applications.json"
-
-def get_app_data() -> Dict[str, Any]:
-    return load_json(APPLICATIONS_FILE, default={
-        "guilds": {},       # guild_id: {"staff_role_id": int, "recruit_role_id": int, "category_id": int, "counter": int}
-        "open_apps": {}     # channel_id: {"user_id": int, "guild_id": int, "app_num": int, "status": str}
-    })
-
-def save_app_data(data: Dict[str, Any]):
-    save_json(APPLICATIONS_FILE, data)
+APPLICATIONS_FILE = os.path.join("data", "applications.json")
+DEFAULT_DATA = {"guilds": {}, "open_apps": {}}
+SUBMISSION_LOCKS: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+ACTION_LOCKS: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
-# ==========================================
-# APPLICATION RESUME MODAL
-# ==========================================
-class RustApplicationModal(Modal, title="Rust Team Application / Resume"):
+def get_app_data() -> dict[str, Any]:
+    data = load_json(APPLICATIONS_FILE, DEFAULT_DATA)
+    if not isinstance(data, dict):
+        return {"guilds": {}, "open_apps": {}}
+    if not isinstance(data.get("guilds"), dict):
+        data["guilds"] = {}
+    if not isinstance(data.get("open_apps"), dict):
+        data["open_apps"] = {}
+    return data
+
+
+def guild_defaults() -> dict[str, Any]:
+    return {"staff_role_id": None, "recruit_role_id": None, "category_id": None, "counter": 0}
+
+
+def mutable_guild_config(data: dict[str, Any], guild_id: int) -> dict[str, Any]:
+    guilds = data.setdefault("guilds", {})
+    if not isinstance(guilds, dict):
+        data["guilds"] = guilds = {}
+    config = guilds.setdefault(str(guild_id), guild_defaults())
+    if not isinstance(config, dict):
+        guilds[str(guild_id)] = config = guild_defaults()
+    return config
+
+
+def mutable_open_apps(data: dict[str, Any]) -> dict[str, Any]:
+    open_apps = data.setdefault("open_apps", {})
+    if not isinstance(open_apps, dict):
+        data["open_apps"] = open_apps = {}
+    return open_apps
+
+
+def is_current_reviewer(interaction: discord.Interaction) -> bool:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return False
+    if interaction.user.guild_permissions.administrator:
+        return True
+    role_id = get_app_data()["guilds"].get(str(interaction.guild_id), {}).get("staff_role_id")
+    return bool(role_id and interaction.user.get_role(safe_int(role_id)))
+
+
+def application_record(interaction: discord.Interaction) -> dict[str, Any] | None:
+    record = get_app_data()["open_apps"].get(str(interaction.channel_id))
+    if not isinstance(record, dict) or safe_int(record.get("guild_id")) != interaction.guild_id:
+        return None
+    if safe_int(record.get("user_id")) <= 0:
+        return None
+    return record
+
+
+def remove_application(channel_id: int | str) -> dict[str, Any] | None:
+    def remove(data: dict) -> dict[str, Any] | None:
+        return mutable_open_apps(data).pop(str(channel_id), None)
+
+    return update_json(APPLICATIONS_FILE, remove, DEFAULT_DATA)
+
+
+class RustApplicationModal(Modal, title="Rust Console Team Application"):
     age_tz = TextInput(
-        label="1. Age & Timezone",
-        placeholder="e.g., 20 | EST (US East)",
+        label="Age & Timezone",
+        placeholder="e.g. 20 | US Eastern",
         min_length=2,
         max_length=60,
-        required=True
     )
     console_hours = TextInput(
-        label="2. Console / Platform & Rust Hours",
-        placeholder="e.g., PS5 | 3,200 hrs (or Xbox / PC)",
+        label="Console & Hours",
+        placeholder="e.g. Xbox Series X | 3,200 Rust Console hours",
         min_length=2,
-        max_length=60,
-        required=True
+        max_length=80,
     )
     desired_role = TextInput(
-        label="3. Primary Role(s)",
-        placeholder="e.g., Main PVPer, Base Builder, Monument Runner, Farmer, Electrician",
+        label="Role(s)",
+        placeholder="e.g. PVPer, builder, farmer, electrician",
         min_length=2,
         max_length=100,
-        required=True
     )
     activity_level = TextInput(
-        label="4. Activity Level & Wipe Availability",
+        label="Activity Level & Wipe Availability",
         style=discord.TextStyle.paragraph,
-        placeholder="e.g., 5-8 hours daily, 100% active on Wipe Day (Thurs/Fri), weekend roamer",
+        placeholder="Daily activity and Thursday wipe availability",
         min_length=10,
         max_length=300,
-        required=True
     )
     rust_experience = TextInput(
-        label="5. Rust Experience & Clan Background",
+        label="Rust Experience & Clan Background",
         style=discord.TextStyle.paragraph,
-        placeholder="Past clans, spray control, monument experience (Oil/Cargo/Launch), raid defenses, etc.",
+        placeholder="Rust Console experience, prior clans, monuments, raids, and defenses",
         min_length=15,
         max_length=1000,
-        required=True
     )
 
     def __init__(self, bot: commands.Bot):
         super().__init__()
         self.bot = bot
 
-    async def on_submit(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
-        if not guild:
-            return await interaction.response.send_message("❌ This command must be used in a server.", ephemeral=True)
+        if not guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("This form must be submitted in a server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with SUBMISSION_LOCKS[guild.id]:
+            data = get_app_data()
+            for channel_id, app_info in data["open_apps"].items():
+                if (
+                    isinstance(app_info, dict)
+                    and safe_int(app_info.get("user_id")) == interaction.user.id
+                    and safe_int(app_info.get("guild_id")) == guild.id
+                ):
+                    existing = guild.get_channel(safe_int(channel_id))
+                    if existing:
+                        await interaction.followup.send(f"❌ You already have an open application: {existing.mention}", ephemeral=True)
+                        return
+                    remove_application(channel_id)
 
-        data = get_app_data()
-        g_id = str(guild.id)
-        guild_conf = data["guilds"].setdefault(g_id, {
-            "staff_role_id": None,
-            "recruit_role_id": None,
-            "category_id": None,
-            "counter": 0
-        })
+            def reserve_number(current: dict) -> tuple[int, dict[str, Any]]:
+                config = mutable_guild_config(current, guild.id)
+                config["counter"] = min(999_999, max(0, safe_int(config.get("counter", 0))) + 1)
+                return config["counter"], dict(config)
 
-        # Check if user already has an active application
-        user_id = interaction.user.id
-        for ch_id, app_info in data.get("open_apps", {}).items():
-            if app_info.get("user_id") == user_id and app_info.get("guild_id") == guild.id:
-                channel = guild.get_channel(int(ch_id))
-                if channel:
-                    return await interaction.response.send_message(
-                        f"❌ You already have an open application ticket: {channel.mention}",
-                        ephemeral=True
-                    )
+            app_num, config = await aupdate_json(APPLICATIONS_FILE, reserve_number, DEFAULT_DATA)
+            category = guild.get_channel(safe_int(config["category_id"])) if config.get("category_id") else None
+            if not isinstance(category, discord.CategoryChannel):
+                category = discord.utils.get(guild.categories, name="📋・APPLICATIONS")
+                if category is None:
+                    try:
+                        category = await guild.create_category("📋・APPLICATIONS", reason="PermBot recruitment applications")
+                    except discord.DiscordException:
+                        await interaction.followup.send("❌ I couldn't create the applications category; ask an administrator to check my Manage Channels permission.", ephemeral=True)
+                        return
 
-        guild_conf["counter"] += 1
-        app_num = guild_conf["counter"]
-        save_app_data(data)
+                def save_category(current: dict) -> None:
+                    mutable_guild_config(current, guild.id)["category_id"] = category.id
 
-        # Get or create Applications category
-        category = None
-        if guild_conf.get("category_id"):
-            category = guild.get_channel(guild_conf["category_id"])
+                await aupdate_json(APPLICATIONS_FILE, save_category, DEFAULT_DATA)
 
-        if not category or not isinstance(category, discord.CategoryChannel):
-            category = discord.utils.get(guild.categories, name="📋・APPLICATIONS")
-            if not category:
-                category = await guild.create_category("📋・APPLICATIONS")
-            guild_conf["category_id"] = category.id
-            save_app_data(data)
+            staff_role_id = config.get("staff_role_id")
+            staff_role = guild.get_role(safe_int(staff_role_id)) if staff_role_id else None
+            bot_member = guild.me
+            if bot_member is None:
+                await interaction.followup.send("❌ The bot member record is unavailable.", ephemeral=True)
+                return
+            overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, embed_links=True),
+                bot_member: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_messages=True),
+            }
+            if staff_role and not staff_role.is_default():
+                overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, embed_links=True)
+            clean_name = re.sub(r"[^a-z0-9_-]", "", interaction.user.name.casefold())[:15] or str(interaction.user.id)
+            try:
+                app_channel = await guild.create_text_channel(
+                    f"app-{app_num:03d}-{clean_name}"[:100],
+                    category=category,
+                    overwrites=overwrites,
+                    topic=f"Rust Console application for user {interaction.user.id}"[:1024],
+                    reason="PermBot recruitment application",
+                )
+            except discord.DiscordException:
+                await interaction.followup.send("❌ I cannot create private application channels.", ephemeral=True)
+                return
 
-        # Build Permissions
-        staff_role = guild.get_role(guild_conf.get("staff_role_id")) if guild_conf.get("staff_role_id") else None
+            record = {"user_id": interaction.user.id, "guild_id": guild.id, "app_num": app_num, "status": "pending"}
 
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(read_messages=False),
-            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True, attach_files=True, embed_links=True),
-            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, manage_channels=True, manage_messages=True)
-        }
-        if staff_role:
-            overwrites[staff_role] = discord.PermissionOverwrite(read_messages=True, send_messages=True, attach_files=True, embed_links=True)
+            def save_record(current: dict) -> None:
+                mutable_open_apps(current)[str(app_channel.id)] = record
 
-        clean_user_name = "".join(c for c in interaction.user.name.lower() if c.isalnum() or c in "-_")[:15]
-        channel_name = f"app-{app_num:03d}-{clean_user_name}"
+            await aupdate_json(APPLICATIONS_FILE, save_record, DEFAULT_DATA)
 
-        try:
-            app_channel = await guild.create_text_channel(
-                name=channel_name,
-                category=category,
-                overwrites=overwrites,
-                topic=f"Rust Application for {interaction.user.name} ({interaction.user.id})"
+            embed = discord.Embed(
+                title=f"📋 Application #{app_num:03d} • {interaction.user.display_name}",
+                description=(
+                    f"**Applicant:** {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"**Account Created:** {discord.utils.format_dt(interaction.user.created_at, 'R')}\n"
+                    f"**Joined Server:** {discord.utils.format_dt(interaction.user.joined_at, 'R') if interaction.user.joined_at else 'Unknown'}"
+                ),
+                color=discord.Color.gold(),
             )
-        except discord.Forbidden:
-            return await interaction.response.send_message("❌ Bot lacks permission to create private application channels.", ephemeral=True)
-
-        # Save active ticket record
-        data["open_apps"][str(app_channel.id)] = {
-            "user_id": interaction.user.id,
-            "guild_id": guild.id,
-            "app_num": app_num,
-            "status": "pending"
-        }
-        save_app_data(data)
-
-        # Build application embed
-        embed = discord.Embed(
-            title=f"📋 Application #{app_num:03d} • {interaction.user.display_name}",
-            description=f"**Applicant:** {interaction.user.mention} (`{interaction.user.id}`)\n**Account Created:** <t:{int(interaction.user.created_at.timestamp())}:R>\n**Joined Server:** <t:{int(interaction.user.joined_at.timestamp()) if interaction.user.joined_at else 0}:R>",
-            color=discord.Color.gold()
-        )
-        embed.add_field(name="🎂 Age & Timezone", value=self.age_tz.value, inline=True)
-        embed.add_field(name="🎮 Console & Rust Hours", value=self.console_hours.value, inline=True)
-        embed.add_field(name="⚔️ Desired Clan Role(s)", value=self.desired_role.value, inline=False)
-        embed.add_field(name="⏰ Activity Level & Availability", value=self.activity_level.value, inline=False)
-        embed.add_field(name="📜 Rust Experience & History", value=self.rust_experience.value, inline=False)
-        embed.set_thumbnail(url=interaction.user.display_avatar.url)
-        embed.set_footer(text="Staff Review Panel • Use buttons below to process this application")
-
-        staff_ping = staff_role.mention if staff_role else "@here"
-        await app_channel.send(
-            content=f"{interaction.user.mention} {staff_ping}",
-            embed=embed,
-            view=AppControlView()
-        )
-
-        await interaction.response.send_message(
-            f"✅ Your application has been submitted! Please view your ticket: {app_channel.mention}",
-            ephemeral=True
-        )
+            embed.add_field(name="Age & Timezone", value=self.age_tz.value, inline=True)
+            embed.add_field(name="Console & Hours", value=self.console_hours.value, inline=True)
+            embed.add_field(name="Role(s)", value=self.desired_role.value, inline=False)
+            embed.add_field(name="Activity Level & Wipe Availability", value=self.activity_level.value, inline=False)
+            embed.add_field(name="Rust Experience & Clan Background", value=self.rust_experience.value, inline=False)
+            embed.set_thumbnail(url=interaction.user.display_avatar.url)
+            content = interaction.user.mention
+            allowed = discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False)
+            if staff_role and not staff_role.is_default():
+                content += f" {staff_role.mention}"
+                allowed = discord.AllowedMentions(users=[interaction.user], roles=[staff_role], everyone=False)
+            try:
+                await app_channel.send(content=content, embed=embed, view=AppControlView(), allowed_mentions=allowed)
+            except discord.DiscordException:
+                # Roll back: a recorded channel without review controls would block this user from re-applying.
+                remove_application(app_channel.id)
+                try:
+                    await app_channel.delete(reason="Application setup failed")
+                except discord.DiscordException:
+                    pass
+                await interaction.followup.send("❌ I couldn't post your application; please try again or contact staff.", ephemeral=True)
+                return
+            await interaction.followup.send(f"✅ Application submitted: {app_channel.mention}", ephemeral=True)
 
 
-# ==========================================
-# REJECTION REASON MODAL
-# ==========================================
 class DenyReasonModal(Modal, title="Application Denial Reason"):
     reason = TextInput(
         label="Reason for Denial",
         style=discord.TextStyle.paragraph,
-        placeholder="Explain why the application was declined (sent via DM)...",
         default="Thank you for applying, but we have decided to move forward with other applicants at this time.",
         max_length=500,
-        required=True
     )
 
-    def __init__(self, target_user: discord.User, channel: discord.TextChannel):
+    def __init__(self, applicant_id: int, channel_id: int):
         super().__init__()
-        self.target_user = target_user
-        self.channel = channel
+        self.applicant_id = applicant_id
+        self.channel_id = channel_id
 
-    async def on_submit(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not is_current_reviewer(interaction) or interaction.channel_id != self.channel_id:
+            await interaction.response.send_message("❌ You are no longer authorized to review this application.", ephemeral=True)
+            return
+        record = application_record(interaction)
+        if not record or safe_int(record.get("user_id")) != self.applicant_id:
+            await interaction.response.send_message("❌ This application is no longer active.", ephemeral=True)
+            return
         await interaction.response.defer()
-
-        # Send DM to applicant
-        try:
+        async with ACTION_LOCKS[self.channel_id]:
+            record = application_record(interaction)
+            if not record or safe_int(record.get("user_id")) != self.applicant_id:
+                await interaction.followup.send("❌ This application was already processed.", ephemeral=True)
+                return
+            remove_application(self.channel_id)
+        applicant = interaction.guild.get_member(self.applicant_id)
+        if applicant is None:
+            try:
+                applicant = await interaction.client.fetch_user(self.applicant_id)
+            except discord.DiscordException:
+                applicant = None
+        if applicant:
             embed = discord.Embed(
                 title="❌ Application Update",
                 description=f"Your application for **{interaction.guild.name}** was not accepted.",
-                color=discord.Color.red()
+                color=discord.Color.red(),
             )
             embed.add_field(name="Reason", value=self.reason.value, inline=False)
-            await self.target_user.send(embed=embed)
-        except Exception:
-            pass
-
-        data = get_app_data()
-        data["open_apps"].pop(str(self.channel.id), None)
-        save_app_data(data)
-
-        deny_embed = discord.Embed(
-            title="🚫 Application Declined",
-            description=f"Applicant {self.target_user.mention} was declined by {interaction.user.mention}.\n**Reason:** {self.reason.value}\n\n*This channel will be deleted in 10 seconds.*",
-            color=discord.Color.red()
+            try:
+                await applicant.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            except discord.Forbidden:
+                pass
+        await interaction.channel.send(
+            embed=discord.Embed(
+                title="🚫 Application Declined",
+                description=f"Declined by **{discord.utils.escape_markdown(interaction.user.display_name)}**.\n**Reason:** {self.reason.value}\n\nClosing in 10 seconds.",
+                color=discord.Color.red(),
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        await self.channel.send(embed=deny_embed)
         await asyncio.sleep(10)
         try:
-            await self.channel.delete()
-        except Exception:
+            await interaction.channel.delete(reason=f"Application denied by {interaction.user} ({interaction.user.id})")
+        except discord.DiscordException:
             pass
 
 
-# ==========================================
-# PERSISTENT APPLICATION CONTROLS (TICKET)
-# ==========================================
 class AppControlView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    def is_staff(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.guild_permissions.administrator:
-            return True
-        data = get_app_data()
-        role_id = data["guilds"].get(str(interaction.guild_id), {}).get("staff_role_id")
-        if role_id and any(r.id == role_id for r in interaction.user.roles):
-            return True
-        return False
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_current_reviewer(interaction):
+            await interaction.response.send_message("❌ Only current application reviewers can use these controls.", ephemeral=True)
+            return False
+        record = application_record(interaction)
+        if not record:
+            await interaction.response.send_message("❌ This application is no longer active.", ephemeral=True)
+            return False
+        if safe_int(record.get("user_id")) == interaction.user.id and not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("❌ You can't review your own application.", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, emoji="✅", custom_id="permbot:app_accept")
-    async def accept_button(self, interaction: discord.Interaction, button: Button):
-        if not self.is_staff(interaction):
-            return await interaction.response.send_message("❌ Only staff members can review applications.", ephemeral=True)
-
-        data = get_app_data()
-        app_info = data.get("open_apps", {}).get(str(interaction.channel_id))
-        if not app_info:
-            return await interaction.response.send_message("❌ Application record not found.", ephemeral=True)
-
-        applicant = interaction.guild.get_member(app_info["user_id"])
-        recruit_role_id = data["guilds"].get(str(interaction.guild_id), {}).get("recruit_role_id")
-        recruit_role = interaction.guild.get_role(recruit_role_id) if recruit_role_id else None
-
-        role_msg = ""
-        if applicant and recruit_role:
+    async def accept_button(self, interaction: discord.Interaction, button: Button) -> None:
+        await interaction.response.defer()
+        async with ACTION_LOCKS[interaction.channel_id]:
+            if not is_current_reviewer(interaction):
+                await interaction.followup.send("❌ Reviewer permission is no longer present.", ephemeral=True)
+                return
+            record = application_record(interaction)
+            if not record:
+                await interaction.followup.send("❌ This application was already processed.", ephemeral=True)
+                return
+            applicant = interaction.guild.get_member(safe_int(record["user_id"]))
+            config = get_app_data()["guilds"].get(str(interaction.guild_id), {})
+            role_id = config.get("recruit_role_id")
+            recruit_role = interaction.guild.get_role(safe_int(role_id)) if role_id else None
+            role_message = ""
+            role_is_assignable = bool(
+                recruit_role
+                and not recruit_role.is_default()
+                and not recruit_role.managed
+                and interaction.guild.me
+                and interaction.guild.me.top_role > recruit_role
+            )
+            if applicant and role_is_assignable:
+                try:
+                    await applicant.add_roles(recruit_role, reason=f"Application #{record['app_num']} accepted by {interaction.user}")
+                    role_message = f"\nGranted **{discord.utils.escape_markdown(recruit_role.name)}**."
+                except discord.Forbidden:
+                    role_message = "\n⚠️ Recruit role assignment failed; check role hierarchy."
+            elif applicant and recruit_role:
+                role_message = "\n⚠️ The configured recruit role is no longer safe or assignable."
+            remove_application(interaction.channel_id)
+            if applicant:
+                try:
+                    await applicant.send(
+                        embed=discord.Embed(
+                            title="🎉 Application Accepted!",
+                            description=f"Your application for **{interaction.guild.name}** was accepted.",
+                            color=discord.Color.green(),
+                        ),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.Forbidden:
+                    pass
+            applicant_name = discord.utils.escape_markdown(applicant.display_name) if applicant else "Unknown applicant"
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    title="✅ Application Accepted",
+                    description=f"**{applicant_name}** was accepted by **{discord.utils.escape_markdown(interaction.user.display_name)}**.{role_message}\n\nClosing in 10 seconds.",
+                    color=discord.Color.green(),
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            await asyncio.sleep(10)
             try:
-                await applicant.add_roles(recruit_role, reason=f"Application #{app_info['app_num']} accepted by {interaction.user.name}")
-                role_msg = f"\n🎉 Granted role: {recruit_role.mention}"
-            except discord.Forbidden:
-                role_msg = "\n⚠️ Failed to assign recruit role (check bot role hierarchy)."
-
-        # DM applicant
-        if applicant:
-            try:
-                dm_embed = discord.Embed(
-                    title="🎉 Application Accepted!",
-                    description=f"Congratulations! Your application for **{interaction.guild.name}** has been **Accepted** by {interaction.user.mention}!",
-                    color=discord.Color.green()
-                )
-                await applicant.send(embed=dm_embed)
-            except Exception:
+                await interaction.channel.delete(reason=f"Application accepted by {interaction.user} ({interaction.user.id})")
+            except discord.DiscordException:
                 pass
 
-        data["open_apps"].pop(str(interaction.channel_id), None)
-        save_app_data(data)
-
-        accept_embed = discord.Embed(
-            title="✅ Application Accepted",
-            description=f"Applicant {applicant.mention if applicant else 'Unknown'} has been **Accepted** by {interaction.user.mention}!{role_msg}\n\n*Closing ticket in 10 seconds...*",
-            color=discord.Color.green()
-        )
-        await interaction.response.send_message(embed=accept_embed)
-        await asyncio.sleep(10)
-        try:
-            await interaction.channel.delete()
-        except Exception:
-            pass
-
     @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger, emoji="❌", custom_id="permbot:app_deny")
-    async def deny_button(self, interaction: discord.Interaction, button: Button):
-        if not self.is_staff(interaction):
-            return await interaction.response.send_message("❌ Only staff members can review applications.", ephemeral=True)
-
-        data = get_app_data()
-        app_info = data.get("open_apps", {}).get(str(interaction.channel_id))
-        if not app_info:
-            return await interaction.response.send_message("❌ Application record not found.", ephemeral=True)
-
-        applicant = interaction.guild.get_member(app_info["user_id"])
-        if not applicant:
-            try:
-                applicant = await interaction.client.fetch_user(app_info["user_id"])
-            except Exception:
-                applicant = None
-
-        if not applicant:
-            return await interaction.response.send_message("❌ Could not locate the applicant user.", ephemeral=True)
-
-        await interaction.response.send_modal(DenyReasonModal(target_user=applicant, channel=interaction.channel))
+    async def deny_button(self, interaction: discord.Interaction, button: Button) -> None:
+        record = application_record(interaction)
+        await interaction.response.send_modal(DenyReasonModal(safe_int(record["user_id"]), interaction.channel_id))
 
     @discord.ui.button(label="Interview", style=discord.ButtonStyle.primary, emoji="🎙️", custom_id="permbot:app_interview")
-    async def interview_button(self, interaction: discord.Interaction, button: Button):
-        if not self.is_staff(interaction):
-            return await interaction.response.send_message("❌ Only staff members can request interviews.", ephemeral=True)
-
-        data = get_app_data()
-        app_info = data.get("open_apps", {}).get(str(interaction.channel_id))
-        applicant_id = app_info["user_id"] if app_info else None
-        mention_str = f"<@{applicant_id}>" if applicant_id else "Applicant"
-
-        embed = discord.Embed(
-            title="🎙️ Voice Interview Requested",
-            description=f"Hey {mention_str}, the recruitment team ({interaction.user.mention}) would like to conduct a brief voice interview with you!\n\nPlease reply here with when you are free to hop in a voice channel.",
-            color=discord.Color.blurple()
+    async def interview_button(self, interaction: discord.Interaction, button: Button) -> None:
+        record = application_record(interaction)
+        applicant_id = safe_int(record["user_id"])
+        await interaction.response.send_message(
+            content=f"<@{applicant_id}>",
+            embed=discord.Embed(
+                title="🎙️ Voice Interview Requested",
+                description="The recruitment team would like a voice interview. Reply here with your availability.",
+                color=discord.Color.blurple(),
+            ),
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(id=applicant_id)], roles=False, everyone=False
+            ),
         )
-        await interaction.response.send_message(content=mention_str, embed=embed)
 
     @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.secondary, emoji="🔒", custom_id="permbot:app_close")
-    async def close_button(self, interaction: discord.Interaction, button: Button):
-        if not self.is_staff(interaction):
-            return await interaction.response.send_message("❌ Only staff members can close this ticket.", ephemeral=True)
-
-        data = get_app_data()
-        data["open_apps"].pop(str(interaction.channel_id), None)
-        save_app_data(data)
-
-        await interaction.response.send_message("🔒 Closing application ticket in 5 seconds...")
+    async def close_button(self, interaction: discord.Interaction, button: Button) -> None:
+        await interaction.response.defer()
+        async with ACTION_LOCKS[interaction.channel_id]:
+            if not application_record(interaction):
+                await interaction.followup.send("❌ This application was already processed.", ephemeral=True)
+                return
+            remove_application(interaction.channel_id)
+        await interaction.followup.send("🔒 Closing application ticket in 5 seconds...")
         await asyncio.sleep(5)
         try:
-            await interaction.channel.delete()
-        except Exception:
+            await interaction.channel.delete(reason=f"Application closed by {interaction.user} ({interaction.user.id})")
+        except discord.DiscordException:
             pass
 
 
-# ==========================================
-# PERSISTENT RECRUITMENT PANEL VIEW
-# ==========================================
 class AppLaunchView(View):
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=None)
         self.bot = bot
 
     @discord.ui.button(label="Apply / Resume", style=discord.ButtonStyle.success, emoji="📝", custom_id="permbot:apply_launch_btn")
-    async def apply_button(self, interaction: discord.Interaction, button: Button):
+    async def apply_button(self, interaction: discord.Interaction, button: Button) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Applications must be opened in a server.", ephemeral=True)
+            return
         await interaction.response.send_modal(RustApplicationModal(self.bot))
 
 
-# ==========================================
-# APPLICATIONS COG & COMMANDS
-# ==========================================
 class Applications(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    async def cog_load(self):
-        # Register persistent views on cog load
+    async def cog_load(self) -> None:
         self.bot.add_view(AppLaunchView(self.bot))
         self.bot.add_view(AppControlView())
 
-    @commands.hybrid_command(name="apppanel", description="Deploy the Rust recruitment application panel.")
+    @commands.hybrid_command(name="apppanel", description="Deploy the Rust Console recruitment application panel.")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
-    @app_commands.describe(
-        channel="Channel to deploy the panel in (defaults to current channel)",
-        title="Custom embed title",
-        description="Custom embed description instructions"
-    )
+    @app_commands.default_permissions(administrator=True)
     async def apppanel(
         self,
         ctx: commands.Context,
-        channel: Optional[discord.TextChannel] = None,
-        title: Optional[str] = "⚔️ Rust Clan Recruitment & Application",
-        description: Optional[str] = "Interested in joining our roster? Click the **Apply / Resume** button below to submit your application!"
-    ):
-        target_channel = channel or ctx.channel
-
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=discord.Color.purple()
-        )
+        channel: discord.TextChannel | None = None,
+        title: str = "⚔️ Rust Console Clan Recruitment & Application",
+        description: str = "Click **Apply / Resume** below to submit your Rust Console application.",
+    ) -> None:
+        target = channel or ctx.channel
+        embed = discord.Embed(title=title[:256], description=description[:4096], color=discord.Color.purple())
         embed.add_field(
-            name="📋 Requirements",
-            value="• Working Microphone & TeamSpeak/Discord\n• Consistent Wipe Day activity\n• Accurate total hours & platform details\n• Mature, no-toxicity clan mindset",
-            inline=False
+            name="Application Fields",
+            value=(
+                "1. Age & Timezone\n2. Console & Hours\n3. Role(s)\n"
+                "4. Activity Level & Wipe Availability\n5. Rust Experience & Clan Background"
+            ),
+            inline=False,
         )
-        embed.add_field(
-            name="📝 Application Fields",
-            value="1️⃣ Age & Timezone\n2️⃣ Console / Platform & Rust Hours\n3️⃣ Primary Role(s)\n4️⃣ Activity Level & Availability\n5️⃣ Rust Experience & Past Clans",
-            inline=False
-        )
-        embed.set_footer(text="PermBot Recruitment Manager • Click below to apply")
+        await target.send(embed=embed, view=AppLaunchView(self.bot), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(f"✅ Recruitment panel deployed to {target.mention}.", ephemeral=ctx.interaction is not None)
 
-        await target_channel.send(embed=embed, view=AppLaunchView(self.bot))
-        if target_channel.id != ctx.channel.id:
-            await ctx.send(f"✅ Recruitment panel deployed to {target_channel.mention}.", ephemeral=True)
-        else:
-            if ctx.interaction:
-                await ctx.send("✅ Recruitment panel deployed successfully!", ephemeral=True)
-
-    @commands.hybrid_command(name="appsetstaff", description="Set the staff/reviewer role for applications.")
+    @commands.hybrid_command(name="appsetstaff", description="Set the application reviewer role.")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
-    @app_commands.describe(role="Role that can review and manage application tickets")
-    async def appsetstaff(self, ctx: commands.Context, role: discord.Role):
-        data = get_app_data()
-        g_id = str(ctx.guild.id)
-        guild_conf = data["guilds"].setdefault(g_id, {
-            "staff_role_id": None,
-            "recruit_role_id": None,
-            "category_id": None,
-            "counter": 0
-        })
-        guild_conf["staff_role_id"] = role.id
-        save_app_data(data)
-        await ctx.send(f"✅ Application reviewer staff role set to {role.mention}.")
+    @app_commands.default_permissions(administrator=True)
+    async def appsetstaff(self, ctx: commands.Context, role: discord.Role) -> None:
+        if role.is_default():
+            raise commands.BadArgument("Choose a private reviewer role, not @everyone.")
 
-    @commands.hybrid_command(name="appsetrole", description="Set the recruit/member role granted upon application acceptance.")
+        def set_role(data: dict) -> None:
+            mutable_guild_config(data, ctx.guild.id)["staff_role_id"] = role.id
+
+        await aupdate_json(APPLICATIONS_FILE, set_role, DEFAULT_DATA)
+        await ctx.send(f"✅ Reviewer role set to {role.mention}.", allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.hybrid_command(name="appsetrole", description="Set the role granted to accepted applicants.")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
-    @app_commands.describe(role="Role automatically given when an applicant is accepted")
-    async def appsetrole(self, ctx: commands.Context, role: discord.Role):
-        data = get_app_data()
-        g_id = str(ctx.guild.id)
-        guild_conf = data["guilds"].setdefault(g_id, {
-            "staff_role_id": None,
-            "recruit_role_id": None,
-            "category_id": None,
-            "counter": 0
-        })
-        guild_conf["recruit_role_id"] = role.id
-        save_app_data(data)
-        await ctx.send(f"✅ Accepted applicant recruit role set to {role.mention}.")
+    @app_commands.default_permissions(administrator=True)
+    async def appsetrole(self, ctx: commands.Context, role: discord.Role) -> None:
+        if role.is_default() or role.managed or not ctx.guild.me or ctx.guild.me.top_role <= role:
+            raise commands.BadArgument("Choose a non-managed role below the bot's highest role.")
+
+        def set_role(data: dict) -> None:
+            mutable_guild_config(data, ctx.guild.id)["recruit_role_id"] = role.id
+
+        await aupdate_json(APPLICATIONS_FILE, set_role, DEFAULT_DATA)
+        await ctx.send(f"✅ Accepted-applicant role set to {role.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
     @commands.hybrid_command(name="appclose", description="Close the active application channel.")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
-    async def appclose(self, ctx: commands.Context):
-        data = get_app_data()
-        ch_id = str(ctx.channel.id)
-        if ch_id not in data.get("open_apps", {}):
-            return await ctx.send("❌ This channel is not an active application ticket.", ephemeral=True)
-
-        data["open_apps"].pop(ch_id, None)
-        save_app_data(data)
+    @app_commands.default_permissions(administrator=True)
+    async def appclose(self, ctx: commands.Context) -> None:
+        async with ACTION_LOCKS[ctx.channel.id]:
+            active = application_record(ctx.interaction) is not None if ctx.interaction else str(ctx.channel.id) in get_app_data()["open_apps"]
+            if not active:
+                await ctx.send("❌ This is not an active application ticket.", ephemeral=True)
+                return
+            remove_application(ctx.channel.id)
         await ctx.send("🔒 Closing application ticket in 5 seconds...")
         await asyncio.sleep(5)
         try:
-            await ctx.channel.delete()
-        except Exception:
+            await ctx.channel.delete(reason=f"Application closed by {ctx.author} ({ctx.author.id})")
+        except discord.DiscordException:
             pass
 
 
-async def setup(bot: commands.Bot):
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Applications(bot))
