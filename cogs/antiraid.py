@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.helpers import delete_after_delay, load_json, safe_int, update_json, aload_json
+from utils.helpers import delete_after_delay, load_json, safe_int, update_json, aload_json, aupdate_json
 
 logger = logging.getLogger("PermBot.AntiRaid")
 ANTIRAID_PATH = os.path.join("data", "antiraid.json")
@@ -29,9 +29,15 @@ class AntiRaid(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.join_trackers: dict[int, deque[float]] = {}
+        self._alert_tasks: set[asyncio.Task] = set()
 
     def get_config(self, guild_id: int) -> dict:
         data = load_json(ANTIRAID_PATH, {})
+        stored = data.get(str(guild_id), {}) if isinstance(data, dict) else {}
+        return {**DEFAULT_CONFIG, **stored} if isinstance(stored, dict) else dict(DEFAULT_CONFIG)
+
+    async def aget_config(self, guild_id: int) -> dict:
+        data = await aload_json(ANTIRAID_PATH, {})
         stored = data.get(str(guild_id), {}) if isinstance(data, dict) else {}
         return {**DEFAULT_CONFIG, **stored} if isinstance(stored, dict) else dict(DEFAULT_CONFIG)
 
@@ -43,35 +49,63 @@ class AntiRaid(commands.Cog):
 
         update_json(ANTIRAID_PATH, store, {})
 
-    async def _send_mod_alert(self, guild: discord.Guild, embed: discord.Embed, *, urgent: bool = False) -> None:
+    def _track_alert(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._alert_tasks.add(task)
+
+        def _done(finished: asyncio.Task) -> None:
+            self._alert_tasks.discard(finished)
+            if not finished.cancelled():
+                exc = finished.exception()
+                if exc is not None:
+                    logger.error("Anti-raid alert task failed", exc_info=exc)
+
+        task.add_done_callback(_done)
+
+    async def _send_mod_alert(self, guild: discord.Guild, embed: discord.Embed, *, urgent: bool = False) -> bool:
         mod_data = await aload_json(MODCONFIG_PATH, {})
         config = mod_data.get(str(guild.id), {}) if isinstance(mod_data, dict) else {}
         if not isinstance(config, dict):
             config = {}
         channel_id = config.get("mod_logs") or config.get("modlog_channel")
         channel = guild.get_channel(safe_int(channel_id)) if channel_id else None
-        if (
-            not isinstance(channel, discord.TextChannel)
-            or channel.permissions_for(guild.default_role).view_channel
-        ):
-            logger.warning("Anti-raid alert suppressed in guild %s because no private moderation log is configured.", guild.id)
-            return
-        try:
-            await channel.send(
-                content="🚨 **@here URGENT: ANTI-RAID SECURITY ALERT**" if urgent else None,
-                embed=embed,
-                allowed_mentions=(
-                    discord.AllowedMentions(everyone=True, users=False, roles=False)
-                    if urgent else discord.AllowedMentions.none()
-                ),
-            )
-        except discord.DiscordException:
-            logger.exception("Failed to send anti-raid alert in guild %s", guild.id)
+        if isinstance(channel, discord.TextChannel) and not channel.permissions_for(guild.default_role).view_channel:
+            try:
+                await channel.send(
+                    content="🚨 **@here URGENT: ANTI-RAID SECURITY ALERT**" if urgent else None,
+                    embed=embed,
+                    allowed_mentions=(
+                        discord.AllowedMentions(everyone=True, users=False, roles=False)
+                        if urgent else discord.AllowedMentions.none()
+                    ),
+                )
+                return True
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception("Failed to send anti-raid alert in guild %s", guild.id)
+
+        # No usable private mod-log: fall back to the server owner's DMs so the alert is not lost.
+        owner = guild.owner
+        if owner is None:
+            try:
+                owner = await self.bot.fetch_user(guild.owner_id)
+            except discord.DiscordException:
+                owner = None
+        if owner is not None:
+            try:
+                await owner.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                return True
+            except discord.DiscordException:
+                logger.warning("Could not DM the owner for anti-raid alert in guild %s", guild.id)
+        logger.warning(
+            "Anti-raid alert could not be delivered in guild %s: no private moderation log and owner DM failed.",
+            guild.id,
+        )
+        return False
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         guild = member.guild
-        config = self.get_config(guild.id)
+        config = await self.aget_config(guild.id)
         if config.get("enabled") is not True:
             return
         now = time.time()
@@ -88,7 +122,7 @@ class AntiRaid(commands.Cog):
             )
             alert.add_field(name="Account Age", value=f"**{account_age_days:.1f} days**")
             alert.add_field(name="Created", value=discord.utils.format_dt(member.created_at, "R"))
-            asyncio.create_task(self._send_mod_alert(guild, alert))
+            self._track_alert(self._send_mod_alert(guild, alert))
 
         tracker = self.join_trackers.setdefault(guild.id, deque())
         tracker.append(now)
@@ -98,17 +132,25 @@ class AntiRaid(commands.Cog):
             tracker.popleft()
 
         if len(tracker) >= threshold and not config.get("shield_active", False):
-            config["shield_active"] = True
-            self.save_config(guild.id, config)
-            embed = discord.Embed(
-                title="🛡️ RAID SHIELD ENGAGED — LOCKDOWN ACTIVE",
-                description=(
-                    f"`{len(tracker)}` members joined within `{window}` seconds. Incoming joins are now handled "
-                    f"with `{config.get('action', 'kick').upper()}` until an administrator uses `!raidshield off` or `/raidshield off`."
-                ),
-                color=discord.Color.red(),
-            )
-            asyncio.create_task(self._send_mod_alert(guild, embed, urgent=True))
+            def engage_shield(data: dict) -> bool:
+                stored = data.get(str(guild.id))
+                current = {**DEFAULT_CONFIG, **stored} if isinstance(stored, dict) else dict(DEFAULT_CONFIG)
+                if current.get("shield_active"):
+                    return False
+                current["shield_active"] = True
+                data[str(guild.id)] = current
+                return True
+
+            if await aupdate_json(ANTIRAID_PATH, engage_shield, {}):
+                embed = discord.Embed(
+                    title="🛡️ RAID SHIELD ENGAGED — LOCKDOWN ACTIVE",
+                    description=(
+                        f"`{len(tracker)}` members joined within `{window}` seconds. Incoming joins are now handled "
+                        f"with `{config.get('action', 'kick').upper()}` until an administrator uses `!raidshield off` or `/raidshield off`."
+                    ),
+                    color=discord.Color.red(),
+                )
+                self._track_alert(self._send_mod_alert(guild, embed, urgent=True))
 
         if config.get("shield_active") and config.get("action") == "kick":
             try:

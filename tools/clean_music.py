@@ -4,7 +4,10 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VALID_EXTENSIONS = {".mp3", ".flac", ".m4a", ".ogg", ".wav", ".opus", ".aac"}
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.media import SUPPORTED_MEDIA_EXTENSIONS  # noqa: E402
+
+VALID_EXTENSIONS = set(SUPPORTED_MEDIA_EXTENSIONS)
 
 # Translation table for Unicode Small-Caps / Obfuscated alphabet
 SMALL_CAPS_MAP = str.maketrans({

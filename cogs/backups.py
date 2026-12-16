@@ -28,7 +28,11 @@ class Backups(commands.Cog):
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_lock = asyncio.Lock()
-        self.auto_backup_loop.start()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if not self.auto_backup_loop.is_running():
+            self.auto_backup_loop.start()
 
     def cog_unload(self) -> None:
         self.auto_backup_loop.cancel()

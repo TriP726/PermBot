@@ -168,7 +168,7 @@ class StatusManager(commands.Cog):
         self._error_channels[guild.id] = error_channel
 
     def _register_shutdown_hooks(self):
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _handle_signal():
             asyncio.create_task(self._graceful_shutdown())

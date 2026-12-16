@@ -9,7 +9,7 @@ from discord.ext import commands
 from discord import app_commands
 from discord.ui import View, Button, Select, Modal, TextInput
 
-from utils.helpers import load_json, safe_int, aupdate_json
+from utils.helpers import load_json, log, safe_int, aupdate_json
 
 RUST_DATA_FILE = "data/rust_data.json"
 
@@ -378,7 +378,11 @@ class RaidAlertModal(Modal, title="🚨 Sound Emergency Raid Alarm"):
         if role:
             content = f"⚠️ {role.mention} **CLAN BASE ACTIVE RAID ALERT IN GRID {grid}!**"
             allowed = discord.AllowedMentions(users=False, roles=[role], everyone=False)
-        await interaction.channel.send(content=content, embed=embed, allowed_mentions=allowed)
+        try:
+            await interaction.channel.send(content=content, embed=embed, allowed_mentions=allowed)
+        except discord.DiscordException:
+            log.exception("Raid alert could not be sent in guild %s", interaction.guild_id)
+            await interaction.followup.send("❌ The raid alert could not be sent in this channel.", ephemeral=True)
 
 
 

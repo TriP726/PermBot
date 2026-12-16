@@ -37,6 +37,9 @@ NOTICES = {
     "mention": "mass mentions are not allowed here",
     "flood": "please slow down — you have been timed out for 60 seconds",
 }
+NOTICES_UNTIMED = {
+    "flood": "please slow down",
+}
 
 
 def contains_invite(text: str) -> bool:
@@ -144,11 +147,12 @@ class Automod(commands.Cog):
         if action is None:
             return
 
+        timed_out = False
         if action == "flood":
-            await self._timeout(message)
+            timed_out = await self._timeout(message)
         await self._delete(message)
-        await self._notice(message, action)
-        await self._log_action(message, action)
+        await self._notice(message, action, timed_out=timed_out)
+        await self._log_action(message, action, timed_out=timed_out)
 
     async def _delete(self, message: discord.Message) -> None:
         try:
@@ -162,20 +166,24 @@ class Automod(commands.Cog):
         except Exception:
             log.exception("AutoMod message deletion failed in guild %s", message.guild.id)
 
-    async def _timeout(self, message: discord.Message) -> None:
+    async def _timeout(self, message: discord.Message) -> bool:
         try:
             await message.author.timeout(
                 datetime.timedelta(seconds=60),
                 reason="[PermBot AutoMod] Message flood",
             )
+            return True
         except discord.NotFound:
-            pass
+            return False
         except discord.Forbidden:
             self._report_missing_permission(message.guild, "moderate_members")
+            return False
         except discord.HTTPException as exc:
             log.warning("AutoMod could not time out a member in guild %s: %s", message.guild.id, exc)
+            return False
         except Exception:
             log.exception("AutoMod timeout failed in guild %s", message.guild.id)
+            return False
 
     def _report_missing_permission(self, guild: discord.Guild, permission: str) -> None:
         key = (guild.id, permission)
@@ -189,7 +197,7 @@ class Automod(commands.Cog):
             permission,
         )
 
-    async def _notice(self, message: discord.Message, action: str) -> None:
+    async def _notice(self, message: discord.Message, action: str, *, timed_out: bool = False) -> None:
         key = (message.guild.id, message.author.id)
         now = time.monotonic()
         if now - self._last_notice.get(key, 0.0) < 15:
@@ -197,16 +205,19 @@ class Automod(commands.Cog):
         self._last_notice[key] = now
         if len(self._last_notice) > 2_000:
             self._last_notice = {notice_key: stamp for notice_key, stamp in self._last_notice.items() if now - stamp < 60}
+        notice = NOTICES[action]
+        if action == "flood" and not timed_out:
+            notice = NOTICES_UNTIMED["flood"]
         try:
             await message.channel.send(
-                f"{message.author.mention}, {NOTICES[action]}.",
+                f"{message.author.mention}, {notice}.",
                 allowed_mentions=discord.AllowedMentions(users=[message.author]),
                 delete_after=8,
             )
         except discord.HTTPException as exc:
             log.debug("AutoMod notice could not be sent in guild %s: %s", message.guild.id, exc)
 
-    async def _log_action(self, message: discord.Message, action: str) -> None:
+    async def _log_action(self, message: discord.Message, action: str, *, timed_out: bool = False) -> None:
         moderation = self.bot.get_cog("Moderation")
         if moderation is None:
             return
@@ -222,11 +233,11 @@ class Automod(commands.Cog):
         )
         embed.add_field(name="Channel", value=getattr(message.channel, "mention", str(message.channel)), inline=True)
         embed.add_field(name="Filter", value=action.capitalize(), inline=True)
-        embed.add_field(
-            name="Action",
-            value="60-second timeout and message deleted" if action == "flood" else "Message deleted",
-            inline=True,
-        )
+        if action == "flood":
+            action_text = "60-second timeout and message deleted" if timed_out else "Message deleted (timeout failed)"
+        else:
+            action_text = "Message deleted"
+        embed.add_field(name="Action", value=action_text, inline=True)
         # The message text is deliberately omitted: Moderation.on_message_delete already logs it.
         try:
             await moderation.log_action(message.guild, embed)
@@ -247,7 +258,7 @@ class Automod(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     async def automod(self, ctx: commands.Context) -> None:
         settings = self.settings(ctx.guild.id)
-        stored = load_json(MODCONFIG_FILE, {})
+        stored = await aload_json(MODCONFIG_FILE, {})
         guild_config = stored.get(str(ctx.guild.id), {}) if isinstance(stored, dict) else {}
         channel_id = None
         if isinstance(guild_config, dict):

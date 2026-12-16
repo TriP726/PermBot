@@ -1,9 +1,8 @@
 """Persistent server events in the America/New_York timezone."""
 
-import asyncio
 import re
 import uuid
-from collections import defaultdict
+import weakref
 from datetime import timedelta
 from typing import Any
 
@@ -19,13 +18,14 @@ from utils.helpers import (
     parse_duration,
     parse_eastern_datetime,
     safe_int,
+    weak_lock,
 )
 
 EVENTS_FILE = "data/events.json"
 DEFAULT_EVENTS = {"events": {}}
 RSVP_STATUSES = ("going", "maybe", "declined")
 MAX_EVENTS_PER_GUILD = 200
-EVENT_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+EVENT_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def get_events_data() -> dict[str, Any]:
@@ -88,7 +88,7 @@ class EventRSVPView(discord.ui.View):
             event[status].append(user_id)
             return {key: list(event[key]) for key in RSVP_STATUSES}
 
-        async with EVENT_LOCKS[self.event_id]:
+        async with weak_lock(EVENT_LOCKS, self.event_id):
             attendees = await aupdate_json(EVENTS_FILE, set_rsvp, DEFAULT_EVENTS)
             if attendees is None:
                 await interaction.response.send_message("❌ This event no longer exists in this server.", ephemeral=True)
@@ -299,6 +299,9 @@ class EventsCog(commands.Cog, name="Events"):
     @commands.guild_only()
     async def event_delete(self, ctx: commands.Context, event_id: str) -> None:
         clean_id = event_id.strip().casefold()
+        if not re.fullmatch(r"[0-9a-f]{12}", clean_id):
+            await ctx.send("❌ No event with that ID exists in this server.", ephemeral=True)
+            return
 
         def delete_event(data: dict) -> str:
             events = data.setdefault("events", {})
@@ -312,10 +315,8 @@ class EventsCog(commands.Cog, name="Events"):
             del events[clean_id]
             return "deleted"
 
-        async with EVENT_LOCKS[clean_id]:
+        async with weak_lock(EVENT_LOCKS, clean_id):
             outcome = await aupdate_json(EVENTS_FILE, delete_event, DEFAULT_EVENTS)
-        if outcome == "deleted":
-            EVENT_LOCKS.pop(clean_id, None)
         if outcome == "missing":
             await ctx.send("❌ No event with that ID exists in this server.", ephemeral=True)
         elif outcome == "forbidden":

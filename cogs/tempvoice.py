@@ -2,18 +2,24 @@
 
 import asyncio
 import os
+import weakref
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.helpers import delete_after_delay, load_json, safe_int, aupdate_json
+from utils.helpers import delete_after_delay, load_json, safe_int, aload_json, aupdate_json, weak_lock
 
 DATA_FILE = os.path.join("data", "tempvoice.json")
 
 
 def load_data() -> dict:
     data = load_json(DATA_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+async def aload_data() -> dict:
+    data = await aload_json(DATA_FILE, {})
     return data if isinstance(data, dict) else {}
 
 
@@ -228,7 +234,7 @@ class TempVoiceControlView(discord.ui.View):
 class TempVoice(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.creation_locks: dict[int, asyncio.Lock] = {}
+        self.creation_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         self._reconciled = False
 
     async def cog_load(self) -> None:
@@ -242,7 +248,7 @@ class TempVoice(commands.Cog):
             return
         self._reconciled = True
         stale: list[tuple[str, str]] = []
-        for guild_id, config in list(load_data().items()):
+        for guild_id, config in list((await aload_data()).items()):
             guild = self.bot.get_guild(safe_int(guild_id))
             # A guild that is missing or unavailable at ready (Discord outage) is skipped, not purged:
             # dropping its records would orphan rooms that still exist.
@@ -281,7 +287,7 @@ class TempVoice(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     async def setup_temp_voice(self, ctx: commands.Context) -> None:
         status = await ctx.send("Setting up the dynamic voice hub…")
-        config = load_data().get(str(ctx.guild.id), {})
+        config = (await aload_data()).get(str(ctx.guild.id), {})
         category = ctx.guild.get_channel(safe_int(config.get("category_id", 0))) if config.get("category_id") else None
         hub = ctx.guild.get_channel(safe_int(config.get("hub_id", 0))) if config.get("hub_id") else None
         try:
@@ -319,14 +325,14 @@ class TempVoice(commands.Cog):
             return
         guild = member.guild
         guild_id = str(guild.id)
-        config = load_data().get(guild_id)
+        config = (await aload_data()).get(guild_id)
         if not isinstance(config, dict):
             return
         active = config.get("active_channels", {})
         if not isinstance(active, dict):
             active = {}
         if after.channel and after.channel.id == safe_int(config.get("hub_id")):
-            lock = self.creation_locks.setdefault(member.id, asyncio.Lock())
+            lock = weak_lock(self.creation_locks, member.id)
             async with lock:
                 category = guild.get_channel(safe_int(config.get("category_id", 0)))
                 if not isinstance(category, discord.CategoryChannel):

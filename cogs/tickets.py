@@ -4,26 +4,38 @@ import asyncio
 import io
 import os
 import re
+import weakref
 from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.helpers import delete_after_delay, load_json, safe_int, aload_json, aupdate_json
+from utils.helpers import delete_after_delay, load_json, safe_int, aload_json, aupdate_json, weak_lock
 
 DATA_FILE = os.path.join("data", "tickets.json")
 MODCONFIG_FILE = os.path.join("data", "modconfig.json")
-DEFAULT_GUILD = {"ticket_counter": 1, "category_id": None, "panel_channel_id": None, "active_tickets": {}}
+DEFAULT_GUILD = {"ticket_counter": 1, "category_id": None, "panel_channel_id": None, "panel_message_id": None, "active_tickets": {}}
 
 
 def default_guild() -> dict:
-    return {"ticket_counter": 1, "category_id": None, "panel_channel_id": None, "active_tickets": {}}
+    return {"ticket_counter": 1, "category_id": None, "panel_channel_id": None, "panel_message_id": None, "active_tickets": {}}
 
 
 def ticket_data() -> dict:
     data = load_json(DATA_FILE, {})
     return data if isinstance(data, dict) else {}
+
+
+def guild_config_for_update(data: dict, guild_id: int) -> dict:
+    """Return a writable guild config dict, repairing malformed entries."""
+    config = data.get(str(guild_id))
+    if not isinstance(config, dict):
+        config = default_guild()
+        data[str(guild_id)] = config
+    if not isinstance(config.get("active_tickets"), dict):
+        config["active_tickets"] = {}
+    return config
 
 
 def get_ticket_record(guild_id: int, channel_id: int) -> dict | None:
@@ -201,8 +213,8 @@ class TicketLauncherView(discord.ui.View):
 class Tickets(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.creation_locks: dict[int, asyncio.Lock] = {}
-        self.closing_locks: dict[int, asyncio.Lock] = {}
+        self.creation_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+        self.closing_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
     async def cog_load(self) -> None:
         self.bot.add_view(TicketLauncherView())
@@ -228,7 +240,8 @@ class Tickets(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     async def setup_tickets(self, ctx: commands.Context, channel: discord.TextChannel | None = None) -> None:
         status = await ctx.send("⚙️ Setting up the support ticket system…")
-        current = ticket_data().get(str(ctx.guild.id), {})
+        raw_current = ticket_data().get(str(ctx.guild.id), {})
+        current = raw_current if isinstance(raw_current, dict) else {}
         category = ctx.guild.get_channel(safe_int(current.get("category_id", 0))) if current.get("category_id") else None
         target = channel
         try:
@@ -258,10 +271,10 @@ class Tickets(commands.Cog):
                 )
 
             def save_setup(data: dict) -> None:
-                guild_data = data.setdefault(str(ctx.guild.id), default_guild())
+                guild_data = guild_config_for_update(data, ctx.guild.id)
                 guild_data["category_id"] = category.id
                 guild_data["panel_channel_id"] = target.id
-                guild_data.setdefault("active_tickets", {})
+                guild_data.setdefault("panel_message_id", None)
                 guild_data.setdefault("ticket_counter", 1)
 
             await aupdate_json(DATA_FILE, save_setup, {})
@@ -275,7 +288,24 @@ class Tickets(commands.Cog):
         )
         embed.add_field(name="Private", value="Only you and authorized server staff can view the ticket.")
         embed.add_field(name="Transcripts", value="A transcript is offered to the creator and moderation log when closed.")
-        await target.send(embed=embed, view=TicketLauncherView(), allowed_mentions=discord.AllowedMentions.none())
+        panel_message = None
+        panel_message_id = safe_int(current.get("panel_message_id", 0))
+        if panel_message_id and current.get("panel_channel_id") == target.id:
+            try:
+                panel_message = await target.fetch_message(panel_message_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                panel_message = None
+        if panel_message is not None:
+            await panel_message.edit(embed=embed, view=TicketLauncherView())
+            panel_id = panel_message.id
+        else:
+            sent_panel = await target.send(embed=embed, view=TicketLauncherView(), allowed_mentions=discord.AllowedMentions.none())
+            panel_id = sent_panel.id
+
+        def save_panel(data: dict) -> None:
+            guild_config_for_update(data, ctx.guild.id)["panel_message_id"] = panel_id
+
+        await aupdate_json(DATA_FILE, save_panel, {})
         await status.edit(content=None, embed=discord.Embed(title="✅ Ticket System Ready", description=f"Panel: {target.mention}", color=discord.Color.green()))
         if ctx.interaction is None:
             asyncio.create_task(delete_after_delay(status, 15))
@@ -285,7 +315,7 @@ class Tickets(commands.Cog):
             await interaction.response.send_message("Tickets must be opened in a server.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        lock = self.creation_locks.setdefault(interaction.guild_id, asyncio.Lock())
+        lock = weak_lock(self.creation_locks, interaction.guild_id)
         async with lock:
             snapshot = ticket_data()
             guild_data = snapshot.get(str(interaction.guild_id), {})
@@ -303,19 +333,20 @@ class Tickets(commands.Cog):
                     await interaction.followup.send(f"❌ You already have an open ticket: <#{channel_id}>", ephemeral=True)
                     return
 
-            def reserve(data: dict) -> tuple[int, int | None]:
-                config = data.setdefault(str(interaction.guild_id), default_guild())
-                number = max(1, min(999_999, safe_int(config.get("ticket_counter", 1), 1)))
-                config["ticket_counter"] = number + 1
-                config.setdefault("active_tickets", {})
-                return number, config.get("category_id")
-
-            number, category_id = await aupdate_json(DATA_FILE, reserve, {})
+            category_id = guild_data.get("category_id")
             category = interaction.guild.get_channel(safe_int(category_id)) if category_id else None
             bot_member = interaction.guild.me
             if not isinstance(category, discord.CategoryChannel) or not bot_member:
                 await interaction.followup.send("❌ The ticket system is not configured; ask an administrator to run `/setuptickets`.", ephemeral=True)
                 return
+
+            def reserve(data: dict) -> int:
+                config = guild_config_for_update(data, interaction.guild_id)
+                number = max(1, min(999_999, safe_int(config.get("ticket_counter", 1), 1)))
+                config["ticket_counter"] = number + 1
+                return number
+
+            number = await aupdate_json(DATA_FILE, reserve, {})
             overwrites = {
                 interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
                 interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
@@ -347,8 +378,7 @@ class Tickets(commands.Cog):
             }
 
             def register(data: dict) -> None:
-                config = data.setdefault(str(interaction.guild_id), default_guild())
-                config.setdefault("active_tickets", {})[str(channel.id)] = record
+                guild_config_for_update(data, interaction.guild_id)["active_tickets"][str(channel.id)] = record
 
             await aupdate_json(DATA_FILE, register, {})
             embed = discord.Embed(
@@ -399,15 +429,15 @@ class Tickets(commands.Cog):
         return io.BytesIO(transcript.encode("utf-8", errors="replace")), filename
 
     async def close_ticket_channel(self, channel: discord.TextChannel, closed_by: discord.User | discord.Member) -> None:
-        lock = self.closing_locks.setdefault(channel.id, asyncio.Lock())
+        lock = weak_lock(self.closing_locks, channel.id)
         async with lock:
             record = get_ticket_record(channel.guild.id, channel.id)
             if not record or record.get("status") == "closing":
                 return
 
             def mark_closing(data: dict) -> None:
-                current = data.get(str(channel.guild.id), {}).get("active_tickets", {}).get(str(channel.id))
-                if current:
+                current = guild_config_for_update(data, channel.guild.id)["active_tickets"].get(str(channel.id))
+                if isinstance(current, dict):
                     current["status"] = "closing"
 
             await aupdate_json(DATA_FILE, mark_closing, {})
@@ -415,7 +445,7 @@ class Tickets(commands.Cog):
                 transcript, filename = await self.generate_transcript(channel)
             except discord.DiscordException:
                 def reopen(data: dict) -> None:
-                    current = data.get(str(channel.guild.id), {}).get("active_tickets", {}).get(str(channel.id))
+                    current = guild_config_for_update(data, channel.guild.id)["active_tickets"].get(str(channel.id))
                     if isinstance(current, dict):
                         current["status"] = "open"
 
@@ -447,7 +477,9 @@ class Tickets(commands.Cog):
                 except discord.DiscordException:
                     pass
             modconfig = await aload_json(MODCONFIG_FILE, {})
-            config = modconfig.get(str(channel.guild.id), {})
+            config = modconfig.get(str(channel.guild.id), {}) if isinstance(modconfig, dict) else {}
+            if not isinstance(config, dict):
+                config = {}
             log_id = config.get("mod_logs") or config.get("modlog_channel")
             log_channel = channel.guild.get_channel(safe_int(log_id)) if log_id else None
             if (
@@ -469,7 +501,7 @@ class Tickets(commands.Cog):
                     pass
 
             def remove(data: dict) -> None:
-                data.get(str(channel.guild.id), {}).get("active_tickets", {}).pop(str(channel.id), None)
+                guild_config_for_update(data, channel.guild.id)["active_tickets"].pop(str(channel.id), None)
 
             await aupdate_json(DATA_FILE, remove, {})
             try:
