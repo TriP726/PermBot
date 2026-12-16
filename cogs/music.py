@@ -231,7 +231,8 @@ def match_score(query: str, candidate: str) -> float:
 
 
 def _local_fields(track: dict[str, Any]) -> tuple[str, str, str, str]:
-    path = Path(str(track.get("path", "")))
+    # Normalize Windows separators so POSIX hosts parse the path the same way.
+    path = Path(str(track.get("path", "")).replace("\\", "/"))
     stem = path.stem
     title = str(track.get("title") or stem)
     artist = str(track.get("artist") or "")
@@ -1315,7 +1316,7 @@ class Music(commands.Cog):
             return []
         matches = []
         for track in tracks:
-            path = Path(str(track.get("path", "")))
+            path = Path(str(track.get("path", "")).replace("\\", "/"))
             parts = [part.casefold() for part in path.parent.parts]
             wanted_parts = wanted.split("/")
             found = any(parts[index:index + len(wanted_parts)] == wanted_parts for index in range(len(parts) - len(wanted_parts) + 1))
