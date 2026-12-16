@@ -84,7 +84,7 @@ class Lyrics(commands.Cog):
             suffix = f" (Part {index}/{len(chunks)})" if len(chunks) > 1 else ""
             embed = discord.Embed(title=f"📜 Lyrics: {safe_title}{suffix}"[:256], description=chunk, color=discord.Color.purple())
             embed.set_footer(text="Lyrics query and results provided by LRCLIB")
-            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(embed=embed, ephemeral=ctx.interaction is not None, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot: commands.Bot) -> None:

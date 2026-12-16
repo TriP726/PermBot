@@ -142,6 +142,7 @@ class AntiRaid(commands.Cog):
                 return True
 
             if await aupdate_json(ANTIRAID_PATH, engage_shield, {}):
+                config["shield_active"] = True
                 embed = discord.Embed(
                     title="🛡️ RAID SHIELD ENGAGED — LOCKDOWN ACTIVE",
                     description=(

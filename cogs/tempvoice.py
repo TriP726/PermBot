@@ -23,8 +23,8 @@ async def aload_data() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def room_record(guild_id: int, channel_id: int) -> dict | None:
-    config = load_data().get(str(guild_id), {})
+async def room_record(guild_id: int, channel_id: int) -> dict | None:
+    config = (await aload_data()).get(str(guild_id), {})
     if not isinstance(config, dict):
         return None
     active = config.get("active_channels", {})
@@ -34,10 +34,10 @@ def room_record(guild_id: int, channel_id: int) -> dict | None:
     return record if isinstance(record, dict) else None
 
 
-def current_room_owner(interaction: discord.Interaction, channel_id: int) -> bool:
+async def current_room_owner(interaction: discord.Interaction, channel_id: int) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
-    record = room_record(interaction.guild_id, channel_id)
+    record = await room_record(interaction.guild_id, channel_id)
     return bool(record and (safe_int(record.get("owner_id")) == interaction.user.id or interaction.user.guild_permissions.administrator))
 
 
@@ -49,7 +49,7 @@ class RenameRoomModal(discord.ui.Modal, title="Rename Voice Channel"):
         self.channel_id = channel_id
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not current_room_owner(interaction, self.channel_id):
+        if not await current_room_owner(interaction, self.channel_id):
             await interaction.response.send_message("❌ You no longer control this room.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(self.channel_id)
@@ -72,7 +72,7 @@ class SetLimitModal(discord.ui.Modal, title="Set Member Limit"):
         self.channel_id = channel_id
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not current_room_owner(interaction, self.channel_id):
+        if not await current_room_owner(interaction, self.channel_id):
             await interaction.response.send_message("❌ You no longer control this room.", ephemeral=True)
             return
         try:
@@ -101,11 +101,11 @@ class KickUserSelect(discord.ui.UserSelect):
         self.channel_id = channel_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        if not current_room_owner(interaction, self.channel_id):
+        if not await current_room_owner(interaction, self.channel_id):
             await interaction.response.send_message("❌ You no longer control this room.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(self.channel_id)
-        record = room_record(interaction.guild_id, self.channel_id)
+        record = await room_record(interaction.guild_id, self.channel_id)
         if not isinstance(channel, discord.VoiceChannel) or not record:
             await interaction.response.send_message("❌ This voice room no longer exists.", ephemeral=True)
             return
@@ -136,12 +136,12 @@ class TransferOwnerSelect(discord.ui.UserSelect):
         self.channel_id = channel_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        if not current_room_owner(interaction, self.channel_id):
+        if not await current_room_owner(interaction, self.channel_id):
             await interaction.response.send_message("❌ You no longer control this room.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(self.channel_id)
         new_owner = interaction.guild.get_member(self.values[0].id)
-        record = room_record(interaction.guild_id, self.channel_id)
+        record = await room_record(interaction.guild_id, self.channel_id)
         if (
             not isinstance(channel, discord.VoiceChannel)
             or not new_owner
@@ -189,7 +189,7 @@ class TempVoiceControlView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         channel_id = interaction.channel_id
-        if channel_id and current_room_owner(interaction, channel_id):
+        if channel_id and await current_room_owner(interaction, channel_id):
             return True
         await interaction.response.send_message("❌ Only the current room owner or an administrator can use these controls.", ephemeral=True)
         return False

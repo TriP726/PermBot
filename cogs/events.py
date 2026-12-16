@@ -214,9 +214,13 @@ class EventDetailsModal(discord.ui.Modal, title="Create Server Event (US Eastern
         embed.add_field(name="❌ Declined (0)", value="None")
         embed.add_field(name="🔗 Calendar", value=f"[Add to Google Calendar]({calendar_url})", inline=False)
         embed.set_footer(text=f"Event ID: {event_id} • Created by {interaction.user.display_name}")
+        view = EventRSVPView(event_id)
+        cog = interaction.client.get_cog("Events")
+        if cog is not None:
+            cog.track_view(event_id, view)
         await interaction.response.send_message(
             embed=embed,
-            view=EventRSVPView(event_id),
+            view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -224,12 +228,21 @@ class EventDetailsModal(discord.ui.Modal, title="Create Server Event (US Eastern
 class EventsCog(commands.Cog, name="Events"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._views: dict[str, EventRSVPView] = {}
+
+    def track_view(self, event_id: str, view: EventRSVPView) -> None:
+        self._views[event_id] = view
 
     async def cog_load(self) -> None:
         for event_id in get_events_data()["events"]:
             event_id = str(event_id)
             if re.fullmatch(r"[0-9a-f]{12}", event_id):
-                self.bot.add_view(EventRSVPView(event_id))
+                view = EventRSVPView(event_id)
+                self.bot.add_view(view)
+                self._views[event_id] = view
+
+    def cog_unload(self) -> None:
+        self._views.clear()
 
     @commands.hybrid_group(name="event", description="Manage server events in US Eastern Time.", fallback="help")
     @commands.guild_only()
@@ -317,6 +330,10 @@ class EventsCog(commands.Cog, name="Events"):
 
         async with weak_lock(EVENT_LOCKS, clean_id):
             outcome = await aupdate_json(EVENTS_FILE, delete_event, DEFAULT_EVENTS)
+        if outcome == "deleted":
+            view = self._views.pop(clean_id, None)
+            if view is not None:
+                view.stop()
         if outcome == "missing":
             await ctx.send("❌ No event with that ID exists in this server.", ephemeral=True)
         elif outcome == "forbidden":
