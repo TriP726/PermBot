@@ -12,7 +12,7 @@ from discord.ext import commands
 
 import apply_patch
 from cogs.applications import RustApplicationModal
-from cogs.general import HELP_CATEGORIES
+from cogs.general import build_help_categories
 from cogs.library import get_local_music_files
 from cogs.music import resolve_media_query, url_has_allowed_domain
 from cogs.player_state import MAX_QUEUE_SIZE
@@ -255,16 +255,15 @@ def test_admin_commands_are_hidden_and_slash_permissioned(tmp_path: Path, monkey
         bot = create_bot()
         async with bot:
             await bot.setup_hook()
-            # The help menu is a static table: no admin-only command may be listed in a public category.
+            # No admin-only command may be listed in a public help category.
             leaked = []
-            for category in HELP_CATEGORIES.values():
+            for category in build_help_categories(bot).values():
                 if category["admin_only"]:
                     continue
-                for syntax, _ in category["commands"]:
-                    name = syntax.split()[0].lstrip("!/")
-                    prefix_command = bot.get_command(name)
+                for entry in category["commands"]:
+                    prefix_command = bot.get_command(entry["name"])
                     if prefix_command and command_is_admin(prefix_command):
-                        leaked.append(name)
+                        leaked.append(entry["name"])
             assert not leaked, f"admin commands listed in public help: {leaked}"
             assert any(command_is_admin(command) for command in bot.walk_commands())
             for command in _walk_app_commands(bot.tree.get_commands()):

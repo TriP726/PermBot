@@ -73,7 +73,7 @@ class Lyrics(commands.Cog):
         if not target_title:
             await ctx.send("❌ No active track or song title was provided.", ephemeral=True)
             return
-        await ctx.defer()
+        await ctx.defer(ephemeral=ctx.interaction is not None)
         lyrics_text = await self.fetch_lyrics(target_title)
         if not lyrics_text:
             await ctx.send("❌ LRCLIB did not return lyrics for that title.", ephemeral=ctx.interaction is not None)

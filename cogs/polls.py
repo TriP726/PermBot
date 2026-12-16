@@ -1,19 +1,18 @@
 """Persistent interactive button polls."""
 
-import asyncio
 import os
 import shlex
-from collections import defaultdict
+import weakref
 from typing import Any
 
 import discord
 from discord.ext import commands
 
-from utils.helpers import create_progress_bar, load_json, safe_int, aupdate_json
+from utils.helpers import create_progress_bar, load_json, safe_int, aupdate_json, weak_lock
 
 POLLS_PATH = os.path.join("data", "polls.json")
 MAX_ACTIVE_POLLS_PER_GUILD = 100
-POLL_LOCKS: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+POLL_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def get_polls() -> dict[str, Any]:
@@ -62,7 +61,7 @@ class PollButton(discord.ui.Button):
                 votes[user_id] = self.option_index
             return dict(poll), removed
 
-        async with POLL_LOCKS[interaction.message.id]:
+        async with weak_lock(POLL_LOCKS, interaction.message.id):
             poll, removed = await aupdate_json(POLLS_PATH, vote, {})
             if poll is None:
                 await interaction.followup.send("❌ This poll has expired or belongs to another server.", ephemeral=True)
@@ -105,13 +104,15 @@ class PollEndButton(discord.ui.Button):
         def end_poll(data: dict) -> dict[str, Any] | None:
             return data.pop(message_id, None)
 
-        async with POLL_LOCKS[interaction.message.id]:
+        async with weak_lock(POLL_LOCKS, interaction.message.id):
             final_poll = await aupdate_json(POLLS_PATH, end_poll, {})
             if final_poll:
                 cog = interaction.client.get_cog("Polls")
                 if cog:
-                    await interaction.message.edit(embed=cog.build_poll_embed(final_poll, finished=True), view=None)
-        POLL_LOCKS.pop(interaction.message.id, None)
+                    try:
+                        await interaction.message.edit(embed=cog.build_poll_embed(final_poll, finished=True), view=None)
+                    except discord.DiscordException:
+                        pass
         await interaction.followup.send("🛑 Poll concluded.", ephemeral=True)
 
 

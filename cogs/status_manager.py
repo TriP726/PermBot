@@ -168,7 +168,7 @@ class StatusManager(commands.Cog):
         self._error_channels[guild.id] = error_channel
 
     def _register_shutdown_hooks(self):
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _handle_signal():
             asyncio.create_task(self._graceful_shutdown())
@@ -213,14 +213,31 @@ class StatusManager(commands.Cog):
     # ------------------------------------------------------------------
     # Error Handlers
     # ------------------------------------------------------------------
+    async def _send_error_reply(self, ctx: commands.Context, *, delete_after: float = 10, **kwargs) -> None:
+        # Context.send only honours ephemeral with an interaction; prefix replies auto-delete instead.
+        if ctx.interaction is not None:
+            kwargs["ephemeral"] = True
+        kwargs["delete_after"] = delete_after
+        try:
+            await ctx.send(**kwargs)
+        except discord.DiscordException:
+            log.debug("Could not send a command-error response to the invoking channel.")
+
     @commands.Cog.listener()
     async def on_command_error(self, ctx: commands.Context, error: Exception):
+        if isinstance(error, commands.HybridCommandError):
+            # Slash hybrids report failures as HybridCommandError, not CommandInvokeError.
+            inner = error.original
+            while isinstance(inner, (commands.HybridCommandError, app_commands.CommandInvokeError)) and getattr(inner, "original", None) is not None:
+                inner = inner.original
+            error = inner if isinstance(inner, commands.CommandError) else commands.CommandInvokeError(inner)
+
         if isinstance(error, commands.CommandOnCooldown):
             embed = discord.Embed(
                 description=f"⏳ **Cooldown:** Please wait `{error.retry_after:.1f}s` before using `{ctx.prefix}{ctx.command.name}` again.",
                 color=discord.Color.orange()
             )
-            await ctx.send(embed=embed, ephemeral=True, delete_after=5)
+            await self._send_error_reply(ctx, embed=embed, delete_after=5)
             return
 
         if isinstance(error, commands.BotMissingPermissions):
@@ -229,7 +246,7 @@ class StatusManager(commands.Cog):
                 description=f"⚠️ **Bot Missing Permissions:** I need {perms} to execute this command.",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed, ephemeral=True)
+            await self._send_error_reply(ctx, embed=embed)
             return
 
         if isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
@@ -237,7 +254,7 @@ class StatusManager(commands.Cog):
                 description="🔒 **Access Denied:** You do not have permission to execute this command.",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed, ephemeral=True, delete_after=6)
+            await self._send_error_reply(ctx, embed=embed, delete_after=6)
             return
 
         if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
@@ -246,14 +263,14 @@ class StatusManager(commands.Cog):
                 description=f"{error}\n\n*Type `!help {ctx.command.name}` or `/{ctx.command.name}` for syntax.*",
                 color=discord.Color.gold()
             )
-            await ctx.send(embed=embed, ephemeral=True, delete_after=10)
+            await self._send_error_reply(ctx, embed=embed, delete_after=10)
             return
 
         if isinstance(error, commands.CommandNotFound):
             return
 
         if isinstance(error, commands.CommandError) and not isinstance(error, commands.CommandInvokeError):
-            await ctx.send(f"❌ {str(error)[:1000]}", ephemeral=True)
+            await self._send_error_reply(ctx, content=f"❌ {str(error)[:1000]}")
             return
 
         original = getattr(error, "original", error)
@@ -263,10 +280,7 @@ class StatusManager(commands.Cog):
             description="❌ An unexpected internal error occurred. It has been reported to `#error-logs`.",
             color=discord.Color.red()
         )
-        try:
-            await ctx.send(embed=user_err, ephemeral=True)
-        except discord.DiscordException:
-            log.debug("Could not send a command-error response to the invoking channel.")
+        await self._send_error_reply(ctx, embed=user_err)
 
         await self._dispatch_error_embed(
             guild=ctx.guild,
@@ -282,11 +296,45 @@ class StatusManager(commands.Cog):
         # @Cog.listener() on_error is dead code. Install the handler on the bot instead (restored on unload).
         self._previous_on_error = self.bot.on_error
         self.bot.on_error = self.handle_event_error
+        self._previous_tree_on_error = self.bot.tree.on_error
+        self.bot.tree.on_error = self.handle_app_command_error
 
     async def cog_unload(self) -> None:
         previous = getattr(self, "_previous_on_error", None)
         if previous is not None:
             self.bot.on_error = previous
+        previous_tree = getattr(self, "_previous_tree_on_error", None)
+        if previous_tree is not None:
+            self.bot.tree.on_error = previous_tree
+
+    async def handle_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        original = error
+        while isinstance(original, (app_commands.CommandInvokeError, commands.HybridCommandError)) and getattr(original, "original", None) is not None:
+            original = original.original
+        tb_str = "".join(traceback.format_exception(type(original), original, original.__traceback__))
+        log.error("Unhandled application command error:\n%s", tb_str)
+
+        user_err = discord.Embed(
+            description="❌ An unexpected internal error occurred. It has been reported to `#error-logs`.",
+            color=discord.Color.red()
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=user_err, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=user_err, ephemeral=True)
+        except discord.DiscordException:
+            log.debug("Could not send an app-command error response.")
+
+        command = interaction.command
+        await self._dispatch_error_embed(
+            guild=interaction.guild,
+            title=f"Command Error: {type(original).__name__}",
+            traceback_str=tb_str,
+            command=command.qualified_name if command else "Unknown",
+            user=interaction.user,
+            channel_source=interaction.channel,
+        )
 
     async def handle_event_error(self, event_method: str, *args, **kwargs):
         exc_type, exc_value, exc_tb = sys.exc_info()

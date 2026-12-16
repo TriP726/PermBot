@@ -8,6 +8,8 @@ from typing import Any
 
 import discord
 
+from utils.media import SUPPORTED_MEDIA_EXTENSIONS
+
 LOGGER = logging.getLogger(__name__)
 
 try:
@@ -15,9 +17,6 @@ try:
 except ImportError:  # pragma: no cover
     mutagen = None
 
-SUPPORTED_MEDIA_EXTENSIONS = (
-    ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".wma", ".alac", ".aiff"
-)
 # Use libswresample's built-in high-quality filter options. Unlike `precision`,
 # these do not silently require an FFmpeg build with the optional soxr backend.
 HQ_RESAMPLE = "aresample=48000:filter_size=64:phase_shift=10:cutoff=0.97:osf=fltp"

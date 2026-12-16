@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from collections.abc import Callable
@@ -326,6 +327,15 @@ async def asave_json(filepath: str | os.PathLike[str], data: Any) -> bool:
 
 async def aupdate_json(filepath: str | os.PathLike[str], updater: Callable[[Any], T], default: Any = None) -> T:
     return await asyncio.to_thread(update_json, filepath, updater, default)
+
+
+def weak_lock(registry: weakref.WeakValueDictionary, key: Any) -> asyncio.Lock:
+    """Return a shared lock for key; the entry vanishes once no task holds it."""
+    lock = registry.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        registry[key] = lock
+    return lock
 
 
 class ParsedDuration(timedelta):
